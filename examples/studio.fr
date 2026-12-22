@@ -2454,9 +2454,8 @@ fn main() {
             .prepare(&device, &queue, ui_ctx.canvas(), sf)
             .unwrap();
 
-        let frame = match surface.get_current_texture() {
-            Ok(f) => f,
-            Err(_) => continue,
+        let Ok(frame) = surface.get_current_texture() else {
+            continue;
         };
         let view = frame.create_view();
         let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
