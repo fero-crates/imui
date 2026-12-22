@@ -1,0 +1,5 @@
+/target
+fero.lock
+*.ppm
+*.png
+.DS_Store

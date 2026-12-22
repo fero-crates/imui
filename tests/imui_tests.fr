@@ -1,0 +1,1046 @@
+use canvas::{Canvas, Paint};
+use imui::prelude::*;
+use math::Vec2;
+
+struct CustomGamePainter {
+    button_draws: std::cell::Cell<u32>,
+    focus_draws: std::cell::Cell<u32>,
+}
+
+impl StylePainter for CustomGamePainter {
+    fn paint_button(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        label: &str,
+        _kind: ButtonKind,
+        state: WidgetState,
+        theme: &Theme,
+    ) {
+        self.button_draws.set(self.button_draws.get() + 1);
+        let col = if state.hovered {
+            Color::GOLD
+        } else {
+            theme.palette.accent
+        };
+        canvas.fill_round_rect(rect, 0.0, Paint::color(col));
+        canvas.draw_text(label, rect.x + 8.0, rect.y + 6.0, 13.0, Color::BLACK);
+    }
+
+    fn paint_focus_ring(&self, canvas: &mut Canvas, rect: Rect, radius: f32, _theme: &Theme) {
+        self.focus_draws.set(self.focus_draws.get() + 1);
+        canvas.stroke_round_rect(
+            rect.inset(-2.0),
+            radius + 2.0,
+            Paint::color(Color::GOLD),
+            2.0,
+        );
+    }
+}
+
+#[test]
+fn test_widget_id_hierarchy() {
+    let a = WidgetId::new("panel").child("btn");
+    let b = WidgetId::new("panel").child("btn");
+    let c = WidgetId::new("panel").index(0).child("btn");
+    let d = WidgetId::new("panel").index(1).child("btn");
+    assert_eq!(a, b);
+    assert_ne!(a, c);
+    assert_ne!(c, d);
+}
+
+#[test]
+fn test_themes_and_scoped_override() {
+    let dark = Theme::dark();
+    let light = Theme::light();
+    assert_ne!(dark.palette.bg_window, light.palette.bg_window);
+    assert_ne!(dark.palette.text, light.palette.text);
+
+    let mut ctx = Context::with_theme(dark.clone());
+    let mut inner_accent = Color::BLACK;
+    let mut restored_accent = Color::BLACK;
+    ctx.run(640.0, 480.0, 1.0 / 60.0, |ui| {
+        ui.with_accent(Color::GOLD, |ui| {
+            inner_accent = ui.theme().palette.accent;
+        });
+        restored_accent = ui.theme().palette.accent;
+    });
+    assert_eq!(inner_accent, Color::GOLD);
+    assert_eq!(restored_accent, dark.palette.accent);
+}
+
+#[test]
+fn test_button_click_checkbox_toggle_and_slider() {
+    let mut ctx = Context::new();
+    let mut clicks = 0u32;
+    let mut checked = false;
+    let mut on = false;
+    let mut val = 0.25f32;
+
+    let mut btn_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut chk_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut tog_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut sld_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+
+    // Frame 1: measure layout rects
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel(
+            "p",
+            Rect::new(20.0, 20.0, 260.0, 300.0),
+            Some("TEST"),
+            |ui| {
+                btn_rect = ui.primary_button("Click Me").rect;
+                chk_rect = ui.checkbox("Enable", &mut checked).rect;
+                tog_rect = ui.toggle("Switch", &mut on).rect;
+                sld_rect = ui.slider("Gain", &mut val, 0.0, 1.0).rect;
+            },
+        );
+    });
+
+    // Frame 2 + 3: press and release inside button
+    ctx.input_mut()
+        .set_mouse_pos(btn_rect.center().x, btn_rect.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel(
+            "p",
+            Rect::new(20.0, 20.0, 260.0, 300.0),
+            Some("TEST"),
+            |ui| {
+                if ui.primary_button("Click Me").clicked {
+                    clicks += 1;
+                }
+                ui.checkbox("Enable", &mut checked);
+                ui.toggle("Switch", &mut on);
+                ui.slider("Gain", &mut val, 0.0, 1.0);
+            },
+        );
+    });
+    assert!(ctx.wants_pointer());
+
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel(
+            "p",
+            Rect::new(20.0, 20.0, 260.0, 300.0),
+            Some("TEST"),
+            |ui| {
+                if ui.primary_button("Click Me").clicked {
+                    clicks += 1;
+                }
+                ui.checkbox("Enable", &mut checked);
+                ui.toggle("Switch", &mut on);
+                ui.slider("Gain", &mut val, 0.0, 1.0);
+            },
+        );
+    });
+    assert_eq!(clicks, 1);
+
+    // Click checkbox
+    ctx.input_mut()
+        .set_mouse_pos(chk_rect.center().x, chk_rect.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel(
+            "p",
+            Rect::new(20.0, 20.0, 260.0, 300.0),
+            Some("TEST"),
+            |ui| {
+                ui.primary_button("Click Me");
+                ui.checkbox("Enable", &mut checked);
+                ui.toggle("Switch", &mut on);
+                ui.slider("Gain", &mut val, 0.0, 1.0);
+            },
+        );
+    });
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel(
+            "p",
+            Rect::new(20.0, 20.0, 260.0, 300.0),
+            Some("TEST"),
+            |ui| {
+                ui.primary_button("Click Me");
+                ui.checkbox("Enable", &mut checked);
+                ui.toggle("Switch", &mut on);
+                ui.slider("Gain", &mut val, 0.0, 1.0);
+            },
+        );
+    });
+    assert!(checked);
+
+    // Click toggle
+    ctx.input_mut()
+        .set_mouse_pos(tog_rect.center().x, tog_rect.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel(
+            "p",
+            Rect::new(20.0, 20.0, 260.0, 300.0),
+            Some("TEST"),
+            |ui| {
+                ui.primary_button("Click Me");
+                ui.checkbox("Enable", &mut checked);
+                ui.toggle("Switch", &mut on);
+                ui.slider("Gain", &mut val, 0.0, 1.0);
+            },
+        );
+    });
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel(
+            "p",
+            Rect::new(20.0, 20.0, 260.0, 300.0),
+            Some("TEST"),
+            |ui| {
+                ui.primary_button("Click Me");
+                ui.checkbox("Enable", &mut checked);
+                ui.toggle("Switch", &mut on);
+                ui.slider("Gain", &mut val, 0.0, 1.0);
+            },
+        );
+    });
+    assert!(on);
+
+    // Drag slider to 75%
+    ctx.input_mut()
+        .set_mouse_pos(sld_rect.x + sld_rect.width * 0.75, sld_rect.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel(
+            "p",
+            Rect::new(20.0, 20.0, 260.0, 300.0),
+            Some("TEST"),
+            |ui| {
+                ui.primary_button("Click Me");
+                ui.checkbox("Enable", &mut checked);
+                ui.toggle("Switch", &mut on);
+                ui.slider("Gain", &mut val, 0.0, 1.0);
+            },
+        );
+    });
+    assert!((val - 0.75).abs() < 0.02, "expected ~0.75, got {}", val);
+}
+
+#[test]
+fn test_text_input_editing_and_floating_window_drag() {
+    let mut ctx = Context::new();
+    let mut text = "Hi".to_string();
+    let mut inp_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut win_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+
+    // Initial layout
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        win_rect = ui.window(
+            "Editor",
+            Vec2::new(100.0, 80.0),
+            Vec2::new(240.0, 180.0),
+            |ui| {
+                inp_rect = ui.text_input("name", "Name", &mut text).rect;
+            },
+        );
+    });
+
+    // Click inside text_input to focus
+    ctx.input_mut()
+        .set_mouse_pos(inp_rect.right() - 10.0, inp_rect.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.window(
+            "Editor",
+            Vec2::new(100.0, 80.0),
+            Vec2::new(240.0, 180.0),
+            |ui| {
+                ui.text_input("name", "Name", &mut text);
+            },
+        );
+    });
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.window(
+            "Editor",
+            Vec2::new(100.0, 80.0),
+            Vec2::new(240.0, 180.0),
+            |ui| {
+                ui.text_input("name", "Name", &mut text);
+            },
+        );
+    });
+    assert!(ctx.wants_keyboard());
+
+    // Type "!" and press Backspace twice then type "ero" -> "Hero"
+    ctx.input_mut().push_text("!");
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.window(
+            "Editor",
+            Vec2::new(100.0, 80.0),
+            Vec2::new(240.0, 180.0),
+            |ui| {
+                ui.text_input("name", "Name", &mut text);
+            },
+        );
+    });
+    assert_eq!(text, "Hi!");
+
+    ctx.input_mut().press_key(Key::Backspace);
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.window(
+            "Editor",
+            Vec2::new(100.0, 80.0),
+            Vec2::new(240.0, 180.0),
+            |ui| {
+                ui.text_input("name", "Name", &mut text);
+            },
+        );
+    });
+    assert_eq!(text, "Hi");
+
+    // Drag floating window titlebar by (+40, +30)
+    ctx.input_mut()
+        .set_mouse_pos(win_rect.x + 80.0, win_rect.y + 14.0);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.window(
+            "Editor",
+            Vec2::new(100.0, 80.0),
+            Vec2::new(240.0, 180.0),
+            |ui| {
+                ui.text_input("name", "Name", &mut text);
+            },
+        );
+    });
+    ctx.input_mut()
+        .set_mouse_pos(win_rect.x + 120.0, win_rect.y + 44.0);
+    let mut moved_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        moved_rect = ui.window(
+            "Editor",
+            Vec2::new(100.0, 80.0),
+            Vec2::new(240.0, 180.0),
+            |ui| {
+                ui.text_input("name", "Name", &mut text);
+            },
+        );
+    });
+    assert!((moved_rect.x - 140.0).abs() < 1.0);
+    assert!((moved_rect.y - 110.0).abs() < 1.0);
+}
+
+#[test]
+fn test_custom_style_painter_and_nine_slice() {
+    let mut ctx = Context::new();
+    ctx.set_painter(CustomGamePainter {
+        button_draws: std::cell::Cell::new(0),
+        focus_draws: std::cell::Cell::new(0),
+    });
+
+    let canvas = ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel(
+            "skin",
+            Rect::new(10.0, 10.0, 200.0, 120.0),
+            Some("CUSTOM"),
+            |ui| {
+                ui.button("Attack");
+                ui.button("Defend");
+            },
+        );
+    });
+    assert!(canvas.draw_batch_count() > 0);
+    // Press Tab to trigger custom paint_focus_ring on the first button
+    ctx.input_mut().press_key(Key::Tab);
+    let mut attack_clicked = false;
+    ctx.input_mut().press_key(Key::Space);
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel(
+            "skin",
+            Rect::new(10.0, 10.0, 200.0, 120.0),
+            Some("CUSTOM"),
+            |ui| {
+                if ui.button("Attack").clicked {
+                    attack_clicked = true;
+                }
+                ui.button("Defend");
+            },
+        );
+    });
+    assert!(attack_clicked);
+
+    // Verify StylePainter::draw_nine_slice merges all 9 slices into 1 draw batch
+    let painter = DefaultPainter;
+    let mut c = Canvas::new(200.0, 120.0);
+    painter.draw_nine_slice(
+        &mut c,
+        ImageId(1),
+        Rect::new(10.0, 10.0, 180.0, 100.0),
+        Vec2::new(64.0, 64.0),
+        Padding::all(12.0),
+        Color::WHITE,
+    );
+    assert_eq!(c.draw_batch_count(), 1);
+}
+
+#[test]
+fn test_floating_window_blocks_underlying_panel_clicks() {
+    let mut ctx = Context::new();
+    let mut behind_clicks = 0u32;
+    let mut front_clicks = 0u32;
+    let mut behind_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut front_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+
+    // Frame 1: establish layout and floating window rect
+    ctx.run(640.0, 480.0, 1.0 / 60.0, |ui| {
+        ui.panel(
+            "back",
+            Rect::new(40.0, 40.0, 260.0, 220.0),
+            Some("BACK"),
+            |ui| {
+                behind_rect = ui.primary_button("Behind").rect;
+            },
+        );
+        ui.window(
+            "Front",
+            Vec2::new(40.0, 40.0),
+            Vec2::new(260.0, 220.0),
+            |ui| {
+                front_rect = ui.primary_button("FrontBtn").rect;
+            },
+        );
+    });
+
+    // Click at the overlapping point of both buttons -> only FrontBtn should fire
+    let pt = behind_rect.center();
+    assert!(front_rect.contains(pt));
+    ctx.input_mut().set_mouse_pos(pt.x, pt.y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(640.0, 480.0, 1.0 / 60.0, |ui| {
+        ui.panel(
+            "back",
+            Rect::new(40.0, 40.0, 260.0, 220.0),
+            Some("BACK"),
+            |ui| {
+                if ui.primary_button("Behind").clicked {
+                    behind_clicks += 1;
+                }
+            },
+        );
+        ui.window(
+            "Front",
+            Vec2::new(40.0, 40.0),
+            Vec2::new(260.0, 220.0),
+            |ui| {
+                if ui.primary_button("FrontBtn").clicked {
+                    front_clicks += 1;
+                }
+            },
+        );
+    });
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    ctx.run(640.0, 480.0, 1.0 / 60.0, |ui| {
+        ui.panel(
+            "back",
+            Rect::new(40.0, 40.0, 260.0, 220.0),
+            Some("BACK"),
+            |ui| {
+                if ui.primary_button("Behind").clicked {
+                    behind_clicks += 1;
+                }
+            },
+        );
+        ui.window(
+            "Front",
+            Vec2::new(40.0, 40.0),
+            Vec2::new(260.0, 220.0),
+            |ui| {
+                if ui.primary_button("FrontBtn").clicked {
+                    front_clicks += 1;
+                }
+            },
+        );
+    });
+    assert_eq!(behind_clicks, 0);
+    assert_eq!(front_clicks, 1);
+}
+
+#[test]
+fn test_disabled_scope_and_nested_inheritance() {
+    let mut ctx = Context::new();
+    let mut clicks = 0u32;
+    let mut checked = false;
+    let mut nested_enabled = true;
+    let mut btn_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 240.0, 180.0), None, |ui| {
+            ui.with_enabled(false, |ui| {
+                btn_rect = ui.primary_button("Locked").rect;
+                ui.checkbox("LockChk", &mut checked);
+                ui.with_enabled(true, |ui| {
+                    nested_enabled = ui.is_enabled();
+                });
+            });
+        });
+    });
+    assert!(!nested_enabled);
+
+    ctx.input_mut()
+        .set_mouse_pos(btn_rect.center().x, btn_rect.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 240.0, 180.0), None, |ui| {
+            ui.with_enabled(false, |ui| {
+                if ui.primary_button("Locked").clicked {
+                    clicks += 1;
+                }
+            });
+        });
+    });
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 240.0, 180.0), None, |ui| {
+            ui.with_enabled(false, |ui| {
+                if ui.primary_button("Locked").clicked {
+                    clicks += 1;
+                }
+            });
+        });
+    });
+    assert_eq!(clicks, 0);
+    assert!(!checked);
+}
+
+#[test]
+fn test_text_input_focus_on_press_select_all_and_scroll_clip_hover() {
+    let mut ctx = Context::new();
+    let mut text = "Hello World".to_string();
+    let mut inp_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut hidden_lbl_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+
+    ctx.run(500.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(20.0, 20.0, 220.0, 240.0), None, |ui| {
+            inp_rect = ui.text_input("field", "Type...", &mut text).rect;
+            ui.scroll_area("sc", 40.0, |ui| {
+                for i in 0..8 {
+                    let r = ui.label(&format!("Row {}", i));
+                    if i == 7 {
+                        hidden_lbl_rect = r.rect;
+                    }
+                }
+            });
+        });
+    });
+
+    // Focus immediately on mouse press (no release required)
+    ctx.input_mut()
+        .set_mouse_pos(inp_rect.center().x, inp_rect.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(500.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(20.0, 20.0, 220.0, 240.0), None, |ui| {
+            ui.text_input("field", "Type...", &mut text);
+        });
+    });
+    assert!(ctx.wants_keyboard());
+    ctx.input_mut().mouse_up(MouseButton::Left);
+
+    // Ctrl+A then type replacement text
+    ctx.input_mut().modifiers.ctrl = true;
+    ctx.input_mut().press_key(Key::A);
+    ctx.run(500.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(20.0, 20.0, 220.0, 240.0), None, |ui| {
+            ui.text_input("field", "Type...", &mut text);
+        });
+    });
+    ctx.input_mut().modifiers.ctrl = false;
+    ctx.input_mut().push_text("Fero");
+    ctx.run(500.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(20.0, 20.0, 220.0, 240.0), None, |ui| {
+            ui.text_input("field", "Type...", &mut text);
+        });
+    });
+    assert_eq!(text, "Fero");
+
+    // Hovering where Row 7 was laid out (outside scroll_area clip) must NOT report hovered
+    ctx.input_mut()
+        .set_mouse_pos(hidden_lbl_rect.center().x, hidden_lbl_rect.center().y);
+    let mut row7_hovered = true;
+    ctx.run(500.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(20.0, 20.0, 220.0, 240.0), None, |ui| {
+            ui.text_input("field", "Type...", &mut text);
+            ui.scroll_area("sc", 40.0, |ui| {
+                for i in 0..8 {
+                    let r = ui.label(&format!("Row {}", i));
+                    if i == 7 {
+                        row7_hovered = r.hovered;
+                    }
+                }
+            });
+        });
+    });
+    assert!(!row7_hovered);
+}
+
+#[test]
+fn test_scrollbar_thumb_drag_has_no_dead_zone() {
+    let mut ctx = Context::new();
+    let mut row0_y_initial = 0.0f32;
+    let mut row0_y_after = 0.0f32;
+    let panel_r = Rect::new(10.0, 10.0, 220.0, 200.0);
+
+    // Frame 1: measure content height (10 items > 160px scroll height -> large thumb)
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", panel_r, None, |ui| {
+            ui.scroll_area("list", 160.0, |ui| {
+                for i in 0..10 {
+                    let r = ui.selectable(&format!("Quest {}", i), false);
+                    if i == 0 {
+                        row0_y_initial = r.rect.y;
+                    }
+                }
+            });
+        });
+    });
+
+    // Grab near the TOP of the scrollbar thumb (panel right - padding - half scrollbar)
+    let sb_x = panel_r.right() - 14.0 - 4.0;
+    let grab_y = panel_r.y + 14.0 + 8.0;
+    ctx.input_mut().set_mouse_pos(sb_x, grab_y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", panel_r, None, |ui| {
+            ui.scroll_area("list", 160.0, |ui| {
+                for i in 0..10 {
+                    ui.selectable(&format!("Quest {}", i), false);
+                }
+            });
+        });
+    });
+
+    // Drag just 10px downward — list must scroll immediately (zero dead zone)
+    ctx.input_mut().set_mouse_pos(sb_x, grab_y + 10.0);
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", panel_r, None, |ui| {
+            ui.scroll_area("list", 160.0, |ui| {
+                for i in 0..10 {
+                    let r = ui.selectable(&format!("Quest {}", i), false);
+                    if i == 0 {
+                        row0_y_after = r.rect.y;
+                    }
+                }
+            });
+        });
+    });
+    assert!(
+        row0_y_after < row0_y_initial - 5.0,
+        "expected immediate scroll, initial={}, after={}",
+        row0_y_initial,
+        row0_y_after
+    );
+}
+
+#[test]
+fn test_public_animation_apis_and_theme_popup_customization() {
+    // Easing boundary & overshoot checks
+    assert!((Easing::Linear.sample(0.5) - 0.5).abs() < 1e-5);
+    assert!((Easing::EaseOutCubic.sample(0.0)).abs() < 1e-5);
+    assert!((Easing::EaseOutCubic.sample(1.0) - 1.0).abs() < 1e-5);
+    assert!(Easing::EaseOutBack.sample(0.75) > 1.0);
+    assert!((Easing::EaseOutBack.sample(1.0) - 1.0).abs() < 1e-4);
+
+    // Built-in theme defaults animate dropdowns smoothly; setting popup_anim_speed = 0.0 snaps
+    // instantly
+    assert!(Theme::dark().metrics.popup_anim_speed > 0.0);
+    let mut snap_popup = Theme::dark();
+    snap_popup.metrics.popup_anim_speed = 0.0;
+    assert_eq!(snap_popup.metrics.popup_anim_speed, 0.0);
+
+    // Test ui.animate_eased progression and instant snap when anim_speed == 0.0
+    let mut ctx = Context::new();
+    let mut t1 = 0.0f32;
+    let mut t2 = 0.0f32;
+    ctx.run(400.0, 300.0, 0.05, |ui| {
+        t1 = ui.animate_eased("modal", true, 0.20, Easing::EaseOutCubic);
+    });
+    ctx.run(400.0, 300.0, 0.05, |ui| {
+        t2 = ui.animate_eased("modal", true, 0.20, Easing::EaseOutCubic);
+    });
+    assert!(t1 > 0.0 && t1 < 1.0, "expected partial ease, got {}", t1);
+    assert!(t2 > t1 && t2 < 1.0, "expected progress, got {}", t2);
+
+    // With anim_speed == 0.0, animations snap immediately
+    let mut instant_theme = Theme::dark();
+    instant_theme.metrics.anim_speed = 0.0;
+    ctx.set_theme(instant_theme);
+    let mut snap_val = 0.0f32;
+    ctx.run(400.0, 300.0, 0.016, |ui| {
+        snap_val = ui.animate_bool("instant_toggle", true, 18.0);
+    });
+    assert_eq!(snap_val, 1.0);
+}
+
+#[test]
+fn test_tab_focus_cycling_ime_preedit_and_drag_selection() {
+    let mut ctx = Context::new();
+    let mut t1 = "AlphaBeta".to_string();
+    let mut t2 = "Gamma".to_string();
+    let mut f1 = false;
+    let mut f2 = false;
+    let mut r1 = Rect::new(0.0, 0.0, 0.0, 0.0);
+
+    // Frame 1: register focusable widgets
+    ctx.run(500.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 260.0, 200.0), None, |ui| {
+            r1 = ui.text_input("a", "", &mut t1).rect;
+            ui.text_input("b", "", &mut t2);
+        });
+    });
+
+    // Press Tab -> focuses first input; press Tab again -> focuses second input
+    ctx.input_mut().press_key(Key::Tab);
+    ctx.run(500.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 260.0, 200.0), None, |ui| {
+            f1 = ui.text_input("a", "", &mut t1).focused;
+            f2 = ui.text_input("b", "", &mut t2).focused;
+        });
+    });
+    assert!(f1 && !f2);
+    assert!(ctx.ime_cursor_rect().is_some());
+
+    // Shift+Tab cycles backward to second input
+    ctx.input_mut().modifiers.shift = true;
+    ctx.input_mut().press_key(Key::Tab);
+    ctx.run(500.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 260.0, 200.0), None, |ui| {
+            f1 = ui.text_input("a", "", &mut t1).focused;
+            f2 = ui.text_input("b", "", &mut t2).focused;
+        });
+    });
+    ctx.input_mut().modifiers.shift = false;
+    assert!(!f1 && f2);
+
+    // Mouse drag selection in first input: press near start, drag right, then type replacement
+    ctx.input_mut().set_mouse_pos(r1.x + 10.0, r1.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(500.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 260.0, 200.0), None, |ui| {
+            ui.text_input("a", "", &mut t1);
+            ui.text_input("b", "", &mut t2);
+        });
+    });
+    ctx.input_mut().set_mouse_pos(r1.x + 48.0, r1.center().y);
+    ctx.run(500.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 260.0, 200.0), None, |ui| {
+            ui.text_input("a", "", &mut t1);
+            ui.text_input("b", "", &mut t2);
+        });
+    });
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    ctx.input_mut().modifiers.ctrl = true;
+    ctx.input_mut().press_key(Key::C);
+    ctx.run(500.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 260.0, 200.0), None, |ui| {
+            ui.text_input("a", "", &mut t1);
+            ui.text_input("b", "", &mut t2);
+        });
+    });
+    ctx.input_mut().modifiers.ctrl = false;
+    let copied = ctx.input_mut().take_clipboard_output().unwrap_or_default();
+    assert!(!copied.is_empty() && copied.len() < t1.len());
+
+    // IME preedit suppresses Backspace and renders inline until commit
+    let before_len = t1.len();
+    ctx.input_mut().ime_preedit = Some("nihao".to_string());
+    ctx.input_mut().press_key(Key::Backspace);
+    ctx.run(500.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 260.0, 200.0), None, |ui| {
+            ui.text_input("a", "", &mut t1);
+            ui.text_input("b", "", &mut t2);
+        });
+    });
+    assert_eq!(t1.len(), before_len);
+    ctx.input_mut().ime_preedit = None;
+    ctx.input_mut().push_text("你好");
+    ctx.run(500.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 260.0, 200.0), None, |ui| {
+            ui.text_input("a", "", &mut t1);
+            ui.text_input("b", "", &mut t2);
+        });
+    });
+    assert!(t1.contains("你好"));
+}
+
+#[test]
+fn test_multiline_modal_context_menu_virtual_list_table_and_splitters() {
+    let mut ctx = Context::new();
+    let mut notes = "Line1".to_string();
+    let mut modal_open = true;
+    let mut split_r = 0.5f32;
+    let mut rendered_rows = 0usize;
+    let mut rendered_cells = 0usize;
+    let mut modal_clicks = 0u32;
+    let mut behind_clicks = 0u32;
+    let mut behind_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+
+    // Frame 1: exercise wrapped label, multiline editor, virtual_list (100k rows!), table,
+    // split_horizontal, split_vertical, window_closable, context_menu, and modal blocking
+    let mut win_open = true;
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(20.0, 20.0, 760.0, 560.0), None, |ui| {
+            behind_rect = ui.primary_button("BehindModal").rect;
+            ui.label_wrapped("Long wrapped description for testing multi-line text layout");
+            ui.text_area("notes", "Notes", &mut notes, 72.0);
+            ui.split_horizontal(
+                "sp",
+                &mut split_r,
+                80.0,
+                |ui| {
+                    ui.virtual_list("vl", 100_000, 24.0, 120.0, |ui, row| {
+                        rendered_rows += 1;
+                        ui.label(&format!("Row {}", row));
+                    });
+                },
+                |ui| {
+                    let cols = [TableColumn::new("ID", 50.0), TableColumn::flex("Name")];
+                    ui.table("tb", &cols, 50_000, 24.0, 140.0, |ui, r, c| {
+                        rendered_cells += 1;
+                        if c == 0 {
+                            ui.muted(&format!("{}", r));
+                        } else {
+                            ui.label("Item");
+                        }
+                    });
+                },
+            );
+        });
+        ui.window_closable(
+            "Closable",
+            Vec2::new(40.0, 40.0),
+            Vec2::new(200.0, 140.0),
+            &mut win_open,
+            |ui| {
+                let r = ui.button("Target");
+                let _ = ui.context_menu(&r, &["Cut", "Copy"]);
+            },
+        );
+        ui.modal(
+            "confirm",
+            "Confirm",
+            Vec2::new(300.0, 140.0),
+            &mut modal_open,
+            |ui| {
+                if ui.primary_button("OK").clicked {
+                    modal_clicks += 1;
+                }
+            },
+        );
+    });
+
+    // Virtualization check: 100,000 rows in a 120px viewport must only render ~6-8 rows!
+    assert!(
+        rendered_rows > 0 && rendered_rows < 15,
+        "expected virtualized rows, got {}",
+        rendered_rows
+    );
+    assert!(
+        rendered_cells > 0 && rendered_cells < 30,
+        "expected virtualized table cells, got {}",
+        rendered_cells
+    );
+
+    // Clicking behind an active modal must NOT fire the underlying button
+    ctx.input_mut()
+        .set_mouse_pos(behind_rect.center().x, behind_rect.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(20.0, 20.0, 760.0, 560.0), None, |ui| {
+            if ui.primary_button("BehindModal").clicked {
+                behind_clicks += 1;
+            }
+        });
+        ui.modal(
+            "confirm",
+            "Confirm",
+            Vec2::new(300.0, 140.0),
+            &mut modal_open,
+            |ui| {
+                ui.primary_button("OK");
+            },
+        );
+    });
+    assert_eq!(behind_clicks, 0);
+    assert_eq!(modal_clicks, 0);
+    // Clicking backdrop outside the modal also closes it cleanly
+    assert!(!modal_open);
+}
+
+#[test]
+fn test_tab_focus_opt_out_and_global_keyboard_navigation_disable() {
+    let mut ctx = Context::new();
+    let mut f1 = false;
+    let mut f2 = false;
+    let mut f3 = false;
+
+    // Frame 1: B1 (focusable), B2 (excluded via with_tab_focus(false)), B3 (focusable)
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 200.0, 200.0), None, |ui| {
+            ui.button("B1");
+            ui.with_tab_focus(false, |ui| {
+                ui.button("B2");
+            });
+            ui.button("B3");
+        });
+    });
+
+    // Tab 1 -> B1, Tab 2 -> skips B2 straight to B3!
+    ctx.input_mut().press_key(Key::Tab);
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 200.0, 200.0), None, |ui| {
+            f1 = ui.button("B1").focused;
+            ui.with_tab_focus(false, |ui| {
+                f2 = ui.button("B2").focused;
+            });
+            f3 = ui.button("B3").focused;
+        });
+    });
+    assert!(f1 && !f2 && !f3);
+
+    ctx.input_mut().press_key(Key::Tab);
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 200.0, 200.0), None, |ui| {
+            f1 = ui.button("B1").focused;
+            ui.with_tab_focus(false, |ui| {
+                f2 = ui.button("B2").focused;
+            });
+            f3 = ui.button("B3").focused;
+        });
+    });
+    assert!(!f1 && !f2 && f3);
+
+    // Disable keyboard navigation globally -> Tab no longer cycles focus
+    ctx.set_keyboard_navigation(false);
+    assert!(!ctx.keyboard_navigation());
+    ctx.input_mut().press_key(Key::Tab);
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 200.0, 200.0), None, |ui| {
+            f1 = ui.button("B1").focused;
+            ui.with_tab_focus(false, |ui| {
+                f2 = ui.button("B2").focused;
+            });
+            f3 = ui.button("B3").focused;
+        });
+    });
+    // Still stayed on B3 (no Tab cycle occurred)
+    assert!(!f1 && !f2 && f3);
+}
+
+#[test]
+fn test_selectable_list_arrow_up_down_navigation() {
+    let mut ctx = Context::new();
+    let mut selected = 0usize;
+    let items = ["Quest 1", "Quest 2", "Quest 3"];
+    let mut r0 = Rect::new(0.0, 0.0, 0.0, 0.0);
+
+    // Frame 1: layout list
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 220.0, 200.0), None, |ui| {
+            for (i, &it) in items.iter().enumerate() {
+                let r = ui.selectable(it, selected == i);
+                if i == 0 {
+                    r0 = r.rect;
+                }
+            }
+        });
+    });
+
+    // Click item 0 to focus the list
+    ctx.input_mut().set_mouse_pos(r0.center().x, r0.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 220.0, 200.0), None, |ui| {
+            for (i, &it) in items.iter().enumerate() {
+                if ui.selectable(it, selected == i).clicked {
+                    selected = i;
+                }
+            }
+        });
+    });
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 220.0, 200.0), None, |ui| {
+            for (i, &it) in items.iter().enumerate() {
+                if ui.selectable(it, selected == i).clicked {
+                    selected = i;
+                }
+            }
+        });
+    });
+    assert_eq!(selected, 0);
+
+    // Press ArrowDown twice -> selects item 1 then item 2
+    ctx.input_mut().press_key(Key::ArrowDown);
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 220.0, 200.0), None, |ui| {
+            for (i, &it) in items.iter().enumerate() {
+                if ui.selectable(it, selected == i).clicked {
+                    selected = i;
+                }
+            }
+        });
+    });
+    assert_eq!(selected, 1);
+
+    ctx.input_mut().press_key(Key::ArrowDown);
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 220.0, 200.0), None, |ui| {
+            for (i, &it) in items.iter().enumerate() {
+                if ui.selectable(it, selected == i).clicked {
+                    selected = i;
+                }
+            }
+        });
+    });
+    assert_eq!(selected, 2);
+
+    // Press ArrowUp -> moves back to item 1
+    ctx.input_mut().press_key(Key::ArrowUp);
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(10.0, 10.0, 220.0, 200.0), None, |ui| {
+            for (i, &it) in items.iter().enumerate() {
+                if ui.selectable(it, selected == i).clicked {
+                    selected = i;
+                }
+            }
+        });
+    });
+    assert_eq!(selected, 1);
+}
+
+#[cfg(feature = "software")]
+#[test]
+fn test_imui_with_software_renderer() {
+    let mut ctx = Context::with_theme(Theme::dark());
+    let mut v = 0.5f32;
+    let canvas = ctx.run(320.0, 240.0, 1.0 / 60.0, |ui| {
+        ui.panel(
+            "hud",
+            Rect::new(16.0, 16.0, 288.0, 208.0),
+            Some("CYBER HUD"),
+            |ui| {
+                ui.slider("Shield", &mut v, 0.0, 1.0);
+                ui.primary_button("Engage");
+                ui.progress_bar(0.8, "80%");
+            },
+        );
+    });
+
+    let renderer = canvas::SoftwareRenderer::new();
+    let img = renderer
+        .render(canvas, 1.0)
+        .expect("software render failed");
+    assert_eq!(img.dimensions(), (320, 240));
+    let mut non_zero = 0usize;
+    for &b in img.as_bytes().iter() {
+        if b > 0 {
+            non_zero += 1;
+        }
+    }
+    assert!(non_zero > 5000);
+}

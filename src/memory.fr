@@ -1,0 +1,262 @@
+//! Cross-frame persistent UI memory (animations, scroll offsets, window geometry, text cursors,
+//! active/focused widget tracking, and deferred popup overlays).
+
+use std::collections::HashMap;
+
+use canvas::Rect;
+use math::Vec2;
+
+use crate::{id::WidgetId, theme::Theme};
+
+/// Persistent state of a floating draggable window.
+#[derive(Clone, Debug)]
+pub(crate) struct WindowMemory {
+    pub(crate) pos: Vec2,
+    pub(crate) size: Vec2,
+    pub(crate) collapsed: bool,
+}
+
+/// Persistent state of a single-line or multi-line text edit widget.
+#[derive(Clone, Debug)]
+pub(crate) struct TextEditMemory {
+    pub(crate) cursor: usize,
+    pub(crate) anchor: usize,
+    pub(crate) scroll_x: f32,
+    pub(crate) scroll_y: f32,
+    pub(crate) blink_time: f32,
+}
+
+impl TextEditMemory {
+    #[inline]
+    pub(crate) fn has_selection(&self) -> bool {
+        self.cursor != self.anchor
+    }
+
+    #[inline]
+    pub(crate) fn selection_range(&self) -> (usize, usize) {
+        if self.cursor <= self.anchor {
+            (self.cursor, self.anchor)
+        } else {
+            (self.anchor, self.cursor)
+        }
+    }
+}
+
+/// Deferred overlay popup drawn on top of all panels at the end of the frame.
+#[derive(Clone, Debug)]
+pub(crate) enum Overlay {
+    Tooltip {
+        pos: Vec2,
+        text: String,
+        theme: Theme,
+    },
+    ComboPopup {
+        id: WidgetId,
+        anchor: Rect,
+        options: Vec<String>,
+        selected: usize,
+        open_t: f32,
+        interactive: bool,
+        theme: Theme,
+    },
+    ContextMenu {
+        id: WidgetId,
+        pos: Vec2,
+        items: Vec<String>,
+        open_t: f32,
+        interactive: bool,
+        theme: Theme,
+    },
+}
+
+/// Cross-frame state store owned by [`crate::Context`].
+pub(crate) struct Memory {
+    pub(crate) hot: Option<WidgetId>,
+    pub(crate) active: Option<WidgetId>,
+    pub(crate) focused: Option<WidgetId>,
+    pub(crate) keyboard_focus_visible: bool,
+    pub(crate) focused_window: Option<WidgetId>,
+    pub(crate) ime_cursor_rect: Option<Rect>,
+    pub(crate) anims: HashMap<u64, f32>,
+    pub(crate) bools: HashMap<u64, bool>,
+    pub(crate) floats: HashMap<u64, f32>,
+    pub(crate) windows: HashMap<u64, WindowMemory>,
+    pub(crate) text_edits: HashMap<u64, TextEditMemory>,
+    pub(crate) open_combo: Option<WidgetId>,
+    pub(crate) combo_selection: HashMap<u64, usize>,
+    pub(crate) open_context_menu: Option<(WidgetId, Vec2)>,
+    pub(crate) context_selection: HashMap<u64, usize>,
+    pub(crate) frame_dt: f32,
+    pub(crate) pointer_over_ui: bool,
+    pub(crate) prev_window_rects: Vec<(WidgetId, Rect)>,
+    pub(crate) window_rects: Vec<(WidgetId, Rect)>,
+    pub(crate) prev_focusable_ids: Vec<WidgetId>,
+    pub(crate) focusable_ids: Vec<WidgetId>,
+    pub(crate) prev_selectable_ids: Vec<(WidgetId, WidgetId)>,
+    pub(crate) selectable_ids: Vec<(WidgetId, WidgetId)>,
+    pub(crate) selectable_arrow_activated: Option<WidgetId>,
+    pub(crate) prev_modal_active: bool,
+    pub(crate) modal_active: bool,
+    pub(crate) overlays: Vec<Overlay>,
+    pub(crate) popup_rect: Option<Rect>,
+}
+
+impl Memory {
+    pub(crate) fn new() -> Memory {
+        Memory {
+            hot: None,
+            active: None,
+            focused: None,
+            keyboard_focus_visible: false,
+            focused_window: None,
+            ime_cursor_rect: None,
+            anims: HashMap::new(),
+            bools: HashMap::new(),
+            floats: HashMap::new(),
+            windows: HashMap::new(),
+            text_edits: HashMap::new(),
+            open_combo: None,
+            combo_selection: HashMap::new(),
+            open_context_menu: None,
+            context_selection: HashMap::new(),
+            frame_dt: 1.0 / 60.0,
+            pointer_over_ui: false,
+            prev_window_rects: Vec::new(),
+            window_rects: Vec::new(),
+            prev_focusable_ids: Vec::new(),
+            focusable_ids: Vec::new(),
+            prev_selectable_ids: Vec::new(),
+            selectable_ids: Vec::new(),
+            selectable_arrow_activated: None,
+            prev_modal_active: false,
+            modal_active: false,
+            overlays: Vec::new(),
+            popup_rect: None,
+        }
+    }
+
+    pub(crate) fn begin_frame(&mut self, dt: f32) {
+        self.frame_dt = dt.clamp(0.0005, 0.1);
+        self.hot = None;
+        self.pointer_over_ui = false;
+        self.ime_cursor_rect = None;
+        self.prev_window_rects = std::mem::take(&mut self.window_rects);
+        self.prev_focusable_ids = std::mem::take(&mut self.focusable_ids);
+        self.prev_selectable_ids = std::mem::take(&mut self.selectable_ids);
+        self.selectable_arrow_activated = None;
+        self.prev_modal_active = self.modal_active;
+        self.modal_active = false;
+        self.overlays.clear();
+    }
+
+    /// Exponentially approaches `target` at `speed` (smooth frame-rate independent easing).
+    /// When `speed <= 0.0`, snaps immediately to `target`.
+    pub(crate) fn animate(&mut self, key: u64, target: f32, speed: f32) -> f32 {
+        if speed <= 0.0 {
+            self.anims.insert(key, target);
+            return target;
+        }
+        let cur = *self.anims.get(&key).unwrap_or(&target);
+        let alpha = 1.0 - (-speed * self.frame_dt).exp();
+        let next = cur + (target - cur) * alpha.clamp(0.0, 1.0);
+        let snapped = if (next - target).abs() < 0.002 {
+            target
+        } else {
+            next
+        };
+        self.anims.insert(key, snapped);
+        snapped
+    }
+
+    /// Advances a normalized `[0.0, 1.0]` timer linearly toward `target` over `duration_secs`
+    /// scaled by `speed_mult` (initializing unseen keys at `0.0` so popups animate cleanly on
+    /// first appearance).
+    pub(crate) fn animate_linear(
+        &mut self,
+        key: u64,
+        target: f32,
+        duration_secs: f32,
+        speed_mult: f32,
+    ) -> f32 {
+        let t = target.clamp(0.0, 1.0);
+        if duration_secs <= 0.0 || speed_mult <= 0.0 {
+            self.anims.insert(key, t);
+            return t;
+        }
+        let cur = *self.anims.get(&key).unwrap_or(&0.0);
+        let step = (self.frame_dt * speed_mult) / duration_secs;
+        let next = if cur < t {
+            (cur + step).min(t)
+        } else if cur > t {
+            (cur - step).max(t)
+        } else {
+            t
+        };
+        self.anims.insert(key, next);
+        next
+    }
+
+    pub(crate) fn get_bool(&self, id: WidgetId, default_val: bool) -> bool {
+        *self.bools.get(&id.0).unwrap_or(&default_val)
+    }
+
+    pub(crate) fn set_bool(&mut self, id: WidgetId, val: bool) {
+        self.bools.insert(id.0, val);
+    }
+
+    pub(crate) fn get_float(&self, id: WidgetId, default_val: f32) -> f32 {
+        *self.floats.get(&id.0).unwrap_or(&default_val)
+    }
+
+    pub(crate) fn set_float(&mut self, id: WidgetId, val: f32) {
+        self.floats.insert(id.0, val);
+    }
+
+    pub(crate) fn get_or_init_window(
+        &mut self,
+        id: WidgetId,
+        default_pos: Vec2,
+        default_size: Vec2,
+    ) -> WindowMemory {
+        if let Some(w) = self.windows.get(&id.0) {
+            return w.clone();
+        }
+        let wm = WindowMemory {
+            pos: default_pos,
+            size: default_size,
+            collapsed: false,
+        };
+        self.windows.insert(id.0, wm.clone());
+        wm
+    }
+
+    pub(crate) fn get_or_init_text_edit(
+        &mut self,
+        id: WidgetId,
+        char_len: usize,
+    ) -> TextEditMemory {
+        if let Some(te) = self.text_edits.get(&id.0) {
+            let mut copy = te.clone();
+            if copy.cursor > char_len {
+                copy.cursor = char_len;
+            }
+            if copy.anchor > char_len {
+                copy.anchor = char_len;
+            }
+            return copy;
+        }
+        let te = TextEditMemory {
+            cursor: char_len,
+            anchor: char_len,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            blink_time: 0.0,
+        };
+        self.text_edits.insert(id.0, te.clone());
+        te
+    }
+
+    pub(crate) fn set_text_edit(&mut self, id: WidgetId, te: TextEditMemory) {
+        self.text_edits.insert(id.0, te);
+    }
+}

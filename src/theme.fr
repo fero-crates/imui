@@ -1,0 +1,341 @@
+//! Declarative theme tokens (`Palette`, `Metrics`, `Theme`), built-in style presets,
+//! and interaction visual states passed to [`crate::StylePainter`].
+
+use canvas::Color;
+
+/// Padding insets `(top, right, bottom, left)` in logical pixels.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Padding {
+    /// Top inset.
+    pub top: f32,
+    /// Right inset.
+    pub right: f32,
+    /// Bottom inset.
+    pub bottom: f32,
+    /// Left inset.
+    pub left: f32,
+}
+
+impl Padding {
+    /// Uniform padding on all four edges.
+    #[inline]
+    pub const fn all(v: f32) -> Padding {
+        Padding {
+            top: v,
+            right: v,
+            bottom: v,
+            left: v,
+        }
+    }
+
+    /// Symmetric horizontal (`x`) and vertical (`y`) padding.
+    #[inline]
+    pub const fn xy(x: f32, y: f32) -> Padding {
+        Padding {
+            top: y,
+            right: x,
+            bottom: y,
+            left: x,
+        }
+    }
+
+    /// Explicit `(top, right, bottom, left)` padding.
+    #[inline]
+    pub const fn trbl(top: f32, right: f32, bottom: f32, left: f32) -> Padding {
+        Padding {
+            top,
+            right,
+            bottom,
+            left,
+        }
+    }
+}
+
+/// Semantic color palette powering every widget in [`Theme`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Palette {
+    /// Primary panel background top color (subtle vertical gradient start).
+    pub bg_panel_top: Color,
+    /// Primary panel background bottom color.
+    pub bg_panel_bottom: Color,
+    /// Floating window body background.
+    pub bg_window: Color,
+    /// Floating window titlebar background.
+    pub bg_titlebar: Color,
+    /// Inset sub-group / input field background.
+    pub bg_input: Color,
+    /// Default interactive widget surface (buttons, toggles, combo boxes).
+    pub bg_widget: Color,
+    /// Hovered widget surface.
+    pub bg_widget_hover: Color,
+    /// Pressed / active widget surface.
+    pub bg_widget_active: Color,
+    /// Primary brand / highlight accent color.
+    pub accent: Color,
+    /// Hovered accent color.
+    pub accent_hover: Color,
+    /// Active / pressed accent color.
+    pub accent_active: Color,
+    /// Subtle structural border color.
+    pub border: Color,
+    /// Highlighted focus border color (text inputs, active window).
+    pub border_focus: Color,
+    /// Primary readable foreground text color.
+    pub text: Color,
+    /// Secondary / muted label and placeholder text color.
+    pub text_muted: Color,
+    /// Text color drawn on top of solid [`Palette::accent`] surfaces.
+    pub text_on_accent: Color,
+    /// Semantic success / positive color.
+    pub success: Color,
+    /// Semantic warning / highlight color.
+    pub warning: Color,
+    /// Semantic danger / destructive action color.
+    pub danger: Color,
+    /// Drop shadow color.
+    pub shadow: Color,
+}
+
+/// Layout spacing, corner radii, border widths, and typography metrics for [`Theme`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Metrics {
+    /// Corner radius for interactive controls (buttons, inputs, sliders). Set to `0.0` for crisp
+    /// pixel/cyberpunk edges.
+    pub corner_radius: f32,
+    /// Corner radius for panels and floating windows.
+    pub panel_radius: f32,
+    /// Default stroke width for panel and control borders.
+    pub border_width: f32,
+    /// Soft drop shadow blur radius behind panels, windows, and popups (`0.0` disables blur).
+    pub shadow_blur: f32,
+    /// Default inner padding inside panels and windows.
+    pub panel_padding: Padding,
+    /// Default gap between sibling widgets.
+    pub item_spacing: f32,
+    /// Default control row height in logical pixels.
+    pub row_height: f32,
+    /// Floating window titlebar height.
+    pub titlebar_height: f32,
+    /// Default body text font size.
+    pub font_size: f32,
+    /// Section heading font size.
+    pub heading_size: f32,
+    /// Font index inside the renderer's `FontCollection`.
+    pub font_id: u32,
+    /// Scrollbar track width.
+    pub scrollbar_width: f32,
+    /// Global UI animation speed multiplier (`1.0` = smooth default, `> 1.0` = snappier, `0.0` =
+    /// instant/snap with zero animation).
+    pub anim_speed: f32,
+    /// Dropdown/popup open-close animation speed in `1/s` (`22.0` = smooth unfold & fade, `0.0` =
+    /// instant open/close with zero animation).
+    pub popup_anim_speed: f32,
+}
+
+/// Complete declarative visual theme combining [`Palette`] and [`Metrics`].
+///
+/// Built-in presets provide clean minimalist [`Theme::dark`] and [`Theme::light`] palettes.
+/// Customize any token globally via [`crate::Context::set_theme`], override locally via
+/// [`crate::Ui::with_theme`] / [`crate::Ui::with_accent`], or pair with a custom
+/// [`crate::StylePainter`] for refined glassmorphic or luxury ornate skins.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Theme {
+    /// Semantic color tokens.
+    pub palette: Palette,
+    /// Geometry, spacing, and typography tokens.
+    pub metrics: Metrics,
+}
+
+impl Default for Theme {
+    fn default() -> Theme {
+        Theme::dark()
+    }
+}
+
+impl Theme {
+    /// Clean minimalist dark theme (default).
+    pub fn dark() -> Theme {
+        Theme {
+            palette: Palette {
+                bg_panel_top: Color::rgba(0.095, 0.105, 0.13, 0.96),
+                bg_panel_bottom: Color::rgba(0.085, 0.095, 0.118, 0.96),
+                bg_window: Color::rgba(0.095, 0.105, 0.13, 0.98),
+                bg_titlebar: Color::rgba(0.125, 0.138, 0.17, 0.98),
+                bg_input: Color::rgba(0.06, 0.068, 0.085, 0.96),
+                bg_widget: Color::rgba(0.155, 0.17, 0.21, 0.96),
+                bg_widget_hover: Color::rgba(0.20, 0.22, 0.27, 0.98),
+                bg_widget_active: Color::rgba(0.13, 0.145, 0.18, 0.98),
+                accent: Color::hex(0x38BDF8),
+                accent_hover: Color::hex(0x7DD3FC),
+                accent_active: Color::hex(0x0284C7),
+                border: Color::rgba(0.65, 0.72, 0.85, 0.16),
+                border_focus: Color::hex(0x38BDF8),
+                text: Color::rgba(0.94, 0.95, 0.98, 0.96),
+                text_muted: Color::rgba(0.58, 0.63, 0.72, 0.88),
+                text_on_accent: Color::hex(0x081018),
+                success: Color::hex(0x22C55E),
+                warning: Color::hex(0xF59E0B),
+                danger: Color::hex(0xEF4444),
+                shadow: Color::rgba(0.0, 0.0, 0.0, 0.28),
+            },
+            metrics: Metrics {
+                corner_radius: 6.0,
+                panel_radius: 8.0,
+                border_width: 1.0,
+                shadow_blur: 10.0,
+                panel_padding: Padding::all(14.0),
+                item_spacing: 8.0,
+                row_height: 28.0,
+                titlebar_height: 32.0,
+                font_size: 13.0,
+                heading_size: 15.0,
+                font_id: 0,
+                scrollbar_width: 7.0,
+                anim_speed: 1.0,
+                popup_anim_speed: 24.0,
+            },
+        }
+    }
+
+    /// Clean minimalist light theme.
+    pub fn light() -> Theme {
+        Theme {
+            palette: Palette {
+                bg_panel_top: Color::rgba(0.98, 0.985, 0.992, 0.98),
+                bg_panel_bottom: Color::rgba(0.965, 0.972, 0.982, 0.98),
+                bg_window: Color::rgba(0.99, 0.993, 0.998, 0.99),
+                bg_titlebar: Color::rgba(0.935, 0.945, 0.962, 0.99),
+                bg_input: Color::WHITE,
+                bg_widget: Color::rgba(0.91, 0.925, 0.948, 0.96),
+                bg_widget_hover: Color::rgba(0.855, 0.878, 0.915, 0.98),
+                bg_widget_active: Color::rgba(0.80, 0.83, 0.88, 0.98),
+                accent: Color::hex(0x2563EB),
+                accent_hover: Color::hex(0x3B82F6),
+                accent_active: Color::hex(0x1D4ED8),
+                border: Color::rgba(0.12, 0.16, 0.24, 0.14),
+                border_focus: Color::hex(0x2563EB),
+                text: Color::hex(0x0F172A),
+                text_muted: Color::hex(0x526074),
+                text_on_accent: Color::WHITE,
+                success: Color::hex(0x16A34A),
+                warning: Color::hex(0xD97706),
+                danger: Color::hex(0xDC2626),
+                shadow: Color::rgba(0.06, 0.10, 0.18, 0.12),
+            },
+            metrics: Metrics {
+                corner_radius: 6.0,
+                panel_radius: 8.0,
+                border_width: 1.0,
+                shadow_blur: 10.0,
+                panel_padding: Padding::all(14.0),
+                item_spacing: 8.0,
+                row_height: 28.0,
+                titlebar_height: 32.0,
+                font_size: 13.0,
+                heading_size: 15.0,
+                font_id: 0,
+                scrollbar_width: 7.0,
+                anim_speed: 1.0,
+                popup_anim_speed: 24.0,
+            },
+        }
+    }
+
+    /// Returns a copy of this theme with its primary accent color replaced by `accent`.
+    pub fn with_accent(&self, accent: Color) -> Theme {
+        let mut copy = self.clone();
+        copy.palette.accent = accent;
+        copy.palette.accent_hover = accent.lerp(Color::WHITE, 0.18);
+        copy.palette.accent_active = accent.lerp(Color::BLACK, 0.18);
+        copy.palette.border_focus = accent;
+        copy
+    }
+}
+
+/// Semantic button style variant.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ButtonKind {
+    /// Standard neutral surface button.
+    #[default]
+    Default,
+    /// High-emphasis button filled with [`Palette::accent`].
+    Primary,
+    /// Subtle transparent button highlighting only on hover/press.
+    Ghost,
+    /// Destructive action button highlighted with [`Palette::danger`].
+    Danger,
+}
+
+/// Live interaction and animation state of a widget passed to [`crate::StylePainter`].
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct WidgetState {
+    /// Pointer is currently hovering over the widget.
+    pub hovered: bool,
+    /// Widget is currently pressed or being dragged.
+    pub active: bool,
+    /// Widget currently owns keyboard focus.
+    pub focused: bool,
+    /// Widget is non-interactive / disabled.
+    pub disabled: bool,
+    /// Smoothly animated hover blend factor in `[0.0, 1.0]`.
+    pub hover_t: f32,
+    /// Smoothly animated active/press blend factor in `[0.0, 1.0]`.
+    pub active_t: f32,
+}
+
+/// Easing curve for duration-based animations via [`crate::Ui::animate_eased`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Easing {
+    /// Constant linear velocity.
+    Linear,
+    /// Smooth deceleration (ideal for dropdowns, drawers, and panels).
+    #[default]
+    EaseOutCubic,
+    /// Smooth acceleration then deceleration (ideal for tabs and page transitions).
+    EaseInOutCubic,
+    /// Slight overshoot then settle (ideal for game popups, loot cards, and toasts).
+    EaseOutBack,
+    /// Bouncy spring settle.
+    EaseOutElastic,
+}
+
+impl Easing {
+    /// Evaluates the easing curve at normalized progress `t` (clamped to `[0.0, 1.0]`).
+    ///
+    /// Note that overshoot curves ([`Easing::EaseOutBack`], [`Easing::EaseOutElastic`]) can
+    /// temporarily exceed `1.0` before settling at `1.0`.
+    pub fn sample(&self, t: f32) -> f32 {
+        let x = t.clamp(0.0, 1.0);
+        match self {
+            Easing::Linear => x,
+            Easing::EaseOutCubic => {
+                let inv = 1.0 - x;
+                1.0 - inv * inv * inv
+            }
+            Easing::EaseInOutCubic => {
+                if x < 0.5 {
+                    4.0 * x * x * x
+                } else {
+                    let v = -2.0 * x + 2.0;
+                    1.0 - (v * v * v) * 0.5
+                }
+            }
+            Easing::EaseOutBack => {
+                let c1 = 1.70158f32;
+                let c3 = c1 + 1.0;
+                let xm1 = x - 1.0;
+                1.0 + c3 * xm1 * xm1 * xm1 + c1 * xm1 * xm1
+            }
+            Easing::EaseOutElastic => {
+                if x <= 0.0 {
+                    0.0
+                } else if x >= 1.0 {
+                    1.0
+                } else {
+                    let c4 = (2.0 * std::f32::consts::PI) / 3.0;
+                    2.0f32.powf(-10.0 * x) * ((x * 10.0 - 0.75) * c4).sin() + 1.0
+                }
+            }
+        }
+    }
+}

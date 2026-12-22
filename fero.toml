@@ -1,0 +1,29 @@
+[package]
+name = "imui"
+version = "0.1.0"
+description = "Modern customizable immediate-mode UI library with cross-frame memory, flexible layouts, and pluggable StylePainter built on canvas for Fero"
+license = "MIT"
+repository = "https://github.com/fero-crates/imui"
+authors = ["Fero Contributors"]
+categories = ["gui", "game-development"]
+keywords = ["imui", "imgui", "ui", "gui", "hud"]
+
+[dependencies]
+math = "0.1.1"
+canvas = { version = "0.1.1", default-features = false }
+window = { version = "0.1.3", optional = true }
+font = { version = "0.2.1", optional = true }
+
+[dev-dependencies]
+gpu = "0.2.3"
+image = "0.2.1"
+
+[features]
+default = ["window", "gpu"]
+window = ["dep:window"]
+gpu = ["canvas/gpu", "canvas/text", "font"]
+software = ["canvas/software", "font"]
+font = ["dep:font", "canvas/font"]
+
+[doc]
+all-features = true

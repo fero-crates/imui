@@ -1,0 +1,2150 @@
+//! Fero IMUI Studio — Interactive Game Inspector & Style Showcase.
+//!
+//! Demonstrates `imui`'s 3-tier customization by switching live across dramatically different
+//! visual crafts without changing a single line of widget layout or interaction code:
+//! - **Minimal Dark / Minimal Light**: Built-in minimalist `Theme::dark()` / `Theme::light()` +
+//!   `DefaultPainter`
+//! - **Refined (精美)**: Custom `RefinedPainter` — frosted glass surfaces, top specular rim
+//!   highlights, pill satin buttons, concentric jewel sliders, and ambient aurora backdrop
+//! - **Luxury (奢华)**: Custom `LuxuryPainter` — royal obsidian velvet, double gilded Art Deco
+//!   frames, ornate 4-corner brackets & diamonds, metallic brushed-gold buttons, and diamond-cut
+//!   slider thumbs
+//!
+//! Run live:
+//! ```sh
+//! fero run --example studio
+//! ```
+//!
+//! Headless snapshot:
+//! ```sh
+//! fero run --example studio -- --snapshot studio.ppm [dark|light|refined|luxury]
+//! ```
+
+use std::time::Instant;
+
+use canvas::{
+    BlendMode, Canvas, CanvasRenderer, FillRule, Paint, Path, StrokeStyle, TextAlign, TextBaseline,
+    chart::{ChartTheme, LineSeries, line_chart},
+};
+use gpu::{
+    Backends, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, CompositeAlphaMode,
+    DeviceDescriptor, Extent3d, Instance, LoadOp, Origin3d, PowerPreference, PresentMode,
+    RenderPassColorAttachment, RenderPassDescriptor, RequestAdapterOptions, StoreOp,
+    SurfaceConfiguration, SurfaceTarget, TexelCopyBufferInfo, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureUsages, TextureViewDescriptor,
+};
+use imui::prelude::*;
+use math::Vec2;
+use window::{ElementState, Event, KeyCode, RawWindowHandle, Window, WindowAttributes};
+
+struct StudioState {
+    theme_idx: usize,
+    applied_style: usize,
+    inspector_tab: usize,
+    hero_name: String,
+    hero_notes: String,
+    hero_class: usize,
+    volume: f32,
+    fov: f32,
+    rot_speed: f32,
+    star_points: i32,
+    glow_enabled: bool,
+    show_orbit: bool,
+    hollow_core: bool,
+    vsync: bool,
+    quality: usize,
+    star_color: Color,
+    selected_slot: usize,
+    selected_quest: usize,
+    hp: f32,
+    xp: f32,
+    stage_split: f32,
+    show_mixer_win: bool,
+    show_reset_modal: bool,
+    toast_text: String,
+    toast_timer: f32,
+}
+
+impl Default for StudioState {
+    fn default() -> StudioState {
+        StudioState {
+            theme_idx: 2, // Start on Refined to immediately showcase rich customization
+            applied_style: 99,
+            inspector_tab: 0,
+            hero_name: "Astra Nova".to_string(),
+            hero_notes: "Try typing Chinese/Japanese IME here!\nDrag to select text across lines.\nPress Tab to cycle widget focus.".to_string(),
+            hero_class: 1,
+            volume: 0.78,
+            fov: 75.0,
+            rot_speed: 1.2,
+            star_points: 6,
+            glow_enabled: true,
+            show_orbit: true,
+            hollow_core: true,
+            vsync: true,
+            quality: 2,
+            star_color: Color::hex(0x38BDF8),
+            selected_slot: 2,
+            selected_quest: 0,
+            hp: 0.84,
+            xp: 0.62,
+            stage_split: 0.54,
+            show_mixer_win: false,
+            show_reset_modal: false,
+            toast_text: String::new(),
+            toast_timer: 0.0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom Style 1: Refined (精美) — Frosted Glass + Specular Highlights + Pill Craft
+// ---------------------------------------------------------------------------
+
+fn refined_theme() -> Theme {
+    let mut t = Theme::dark();
+    t.palette.bg_panel_top = Color::rgba(0.11, 0.145, 0.24, 0.86);
+    t.palette.bg_panel_bottom = Color::rgba(0.065, 0.088, 0.16, 0.92);
+    t.palette.bg_window = Color::rgba(0.095, 0.125, 0.21, 0.94);
+    t.palette.bg_titlebar = Color::rgba(0.14, 0.185, 0.30, 0.96);
+    t.palette.bg_input = Color::rgba(0.04, 0.06, 0.12, 0.88);
+    t.palette.bg_widget = Color::rgba(0.16, 0.21, 0.34, 0.88);
+    t.palette.bg_widget_hover = Color::rgba(0.22, 0.29, 0.46, 0.95);
+    t.palette.bg_widget_active = Color::rgba(0.13, 0.17, 0.28, 0.96);
+    t.palette.accent = Color::hex(0x38BDF8);
+    t.palette.accent_hover = Color::hex(0x818CF8);
+    t.palette.accent_active = Color::hex(0x0EA5E9);
+    t.palette.border = Color::rgba(0.68, 0.82, 1.0, 0.22);
+    t.palette.border_focus = Color::hex(0x38BDF8);
+    t.palette.text = Color::rgba(0.96, 0.98, 1.0, 0.98);
+    t.palette.text_muted = Color::rgba(0.66, 0.76, 0.92, 0.86);
+    t.palette.text_on_accent = Color::WHITE;
+    t.palette.shadow = Color::rgba(0.01, 0.02, 0.08, 0.50);
+    t.metrics.corner_radius = 12.0;
+    t.metrics.panel_radius = 16.0;
+    t.metrics.border_width = 1.1;
+    t.metrics.shadow_blur = 22.0;
+    t.metrics.popup_anim_speed = 20.0;
+    t
+}
+
+struct RefinedPainter;
+
+impl StylePainter for RefinedPainter {
+    fn paint_panel(&self, canvas: &mut Canvas, rect: Rect, theme: &Theme, title: Option<&str>) {
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let r = m.panel_radius;
+        // Soft ambient drop shadow
+        canvas.draw_shadow(
+            Rect::new(rect.x, rect.y + 8.0, rect.width, rect.height),
+            r,
+            m.shadow_blur,
+            p.shadow,
+        );
+        // Frosted multi-tone vertical glass body
+        canvas.fill_round_rect(
+            rect,
+            r,
+            Paint::linear_gradient(
+                rect.x,
+                rect.y,
+                rect.right(),
+                rect.bottom(),
+                p.bg_panel_top,
+                p.bg_panel_bottom,
+            ),
+        );
+        // Subtle top-half frosted sheen overlay
+        canvas.save();
+        canvas.clip_rect(rect);
+        canvas.fill_round_rect(
+            Rect::new(
+                rect.x + 1.0,
+                rect.y + 1.0,
+                rect.width - 2.0,
+                (rect.height * 0.35).min(80.0),
+            ),
+            r,
+            Paint::linear_gradient(
+                rect.x,
+                rect.y,
+                rect.x,
+                rect.y + 72.0,
+                Color::rgba(1.0, 1.0, 1.0, 0.075),
+                Color::TRANSPARENT,
+            ),
+        );
+        // Crisp 1px top specular glass rim highlight
+        canvas.draw_line(
+            rect.x + r,
+            rect.y + 1.2,
+            rect.right() - r,
+            rect.y + 1.2,
+            Color::rgba(0.85, 0.94, 1.0, 0.34),
+            1.2,
+        );
+        canvas.restore();
+        canvas.stroke_round_rect(rect, r, Paint::Solid(p.border), m.border_width);
+
+        if let Some(t) = title {
+            let bar_h = m.titlebar_height;
+            // Glowing jewel pill indicator
+            canvas.fill_circle(
+                rect.x + 18.0,
+                rect.y + bar_h * 0.5,
+                6.5,
+                Paint::Solid(p.accent.with_alpha(0.22)),
+            );
+            canvas.fill_circle(
+                rect.x + 18.0,
+                rect.y + bar_h * 0.5,
+                3.2,
+                Paint::Solid(p.accent),
+            );
+            canvas.save();
+            canvas.set_font_id(m.font_id);
+            canvas.set_text_align(TextAlign::Left);
+            canvas.set_text_baseline(TextBaseline::Middle);
+            canvas.draw_text(
+                t,
+                rect.x + 30.0,
+                rect.y + bar_h * 0.5,
+                m.heading_size - 0.5,
+                p.text,
+            );
+            canvas.restore();
+            canvas.draw_line(
+                rect.x + 14.0,
+                rect.y + bar_h,
+                rect.right() - 14.0,
+                rect.y + bar_h,
+                Color::rgba(0.75, 0.88, 1.0, 0.16),
+                1.0,
+            );
+        }
+    }
+
+    fn paint_window(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        title: &str,
+        collapsed: bool,
+        focused: bool,
+        theme: &Theme,
+    ) {
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let r = m.panel_radius;
+        canvas.draw_shadow(
+            Rect::new(rect.x, rect.y + 10.0, rect.width, rect.height),
+            r,
+            26.0,
+            p.shadow,
+        );
+        canvas.fill_round_rect(
+            rect,
+            r,
+            Paint::linear_gradient(
+                rect.x,
+                rect.y,
+                rect.x,
+                rect.bottom(),
+                p.bg_titlebar,
+                p.bg_panel_bottom,
+            ),
+        );
+        let tb_h = m.titlebar_height.min(rect.height);
+        // Subtle jewel status dots on right of titlebar
+        let dy = rect.y + tb_h * 0.5;
+        canvas.fill_circle(rect.right() - 16.0, dy, 3.5, Paint::Solid(p.accent));
+        canvas.fill_circle(
+            rect.right() - 28.0,
+            dy,
+            3.5,
+            Paint::Solid(p.accent_hover.with_alpha(0.7)),
+        );
+        // Collapse chevron
+        let cx = rect.x + 16.0;
+        let mut chev = Path::new();
+        if collapsed {
+            chev.move_to(cx - 3.0, dy - 4.0);
+            chev.line_to(cx + 3.5, dy);
+            chev.line_to(cx - 3.0, dy + 4.0);
+        } else {
+            chev.move_to(cx - 4.0, dy - 2.0);
+            chev.line_to(cx, dy + 3.0);
+            chev.line_to(cx + 4.0, dy - 2.0);
+        }
+        canvas.stroke_path(&chev, Paint::Solid(p.accent), &StrokeStyle::round(1.8));
+        canvas.save();
+        canvas.set_font_id(m.font_id);
+        canvas.set_text_align(TextAlign::Left);
+        canvas.set_text_baseline(TextBaseline::Middle);
+        canvas.draw_text(title, rect.x + 28.0, dy, m.font_size + 0.5, p.text);
+        canvas.restore();
+        if !collapsed {
+            canvas.draw_line(
+                rect.x + 12.0,
+                rect.y + tb_h,
+                rect.right() - 12.0,
+                rect.y + tb_h,
+                p.border,
+                1.0,
+            );
+        }
+        canvas.draw_line(
+            rect.x + r,
+            rect.y + 1.2,
+            rect.right() - r,
+            rect.y + 1.2,
+            Color::rgba(0.88, 0.95, 1.0, 0.42),
+            1.2,
+        );
+        let bcol = if focused {
+            p.border_focus.with_alpha(0.75)
+        } else {
+            p.border
+        };
+        canvas.stroke_round_rect(rect, r, Paint::Solid(bcol), 1.3);
+    }
+
+    fn paint_button(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        label: &str,
+        kind: ButtonKind,
+        state: WidgetState,
+        theme: &Theme,
+    ) {
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let alpha = if state.disabled { 0.45 } else { 1.0 };
+        let rad = (rect.height * 0.46).min(14.0);
+
+        match kind {
+            ButtonKind::Primary => {
+                if !state.disabled {
+                    canvas.draw_shadow(
+                        Rect::new(rect.x, rect.y + 2.0, rect.width, rect.height),
+                        rad,
+                        7.0 + state.hover_t * 2.5,
+                        p.accent.with_alpha(0.28),
+                    );
+                }
+                let c0 = p
+                    .accent
+                    .lerp(Color::WHITE, state.hover_t * 0.14)
+                    .mul_alpha(alpha);
+                let c1 = p
+                    .accent_hover
+                    .lerp(Color::BLACK, state.active_t * 0.18)
+                    .mul_alpha(alpha);
+                canvas.fill_round_rect(
+                    rect,
+                    rad,
+                    Paint::linear_gradient(rect.x, rect.y, rect.right(), rect.bottom(), c0, c1),
+                );
+                canvas.stroke_round_rect(
+                    rect.inset(0.5),
+                    rad,
+                    Paint::Solid(Color::rgba(1.0, 1.0, 1.0, 0.36 * alpha)),
+                    1.0,
+                );
+            }
+            ButtonKind::Danger => {
+                let c0 = p
+                    .danger
+                    .lerp(Color::WHITE, 0.12 + state.hover_t * 0.1)
+                    .mul_alpha(alpha);
+                let c1 = p
+                    .danger
+                    .lerp(Color::BLACK, 0.20 + state.active_t * 0.12)
+                    .mul_alpha(alpha);
+                canvas.fill_round_rect(
+                    rect,
+                    rad,
+                    Paint::linear_gradient(rect.x, rect.y, rect.x, rect.bottom(), c0, c1),
+                );
+                canvas.stroke_round_rect(
+                    rect.inset(0.5),
+                    rad,
+                    Paint::Solid(Color::rgba(1.0, 0.85, 0.85, 0.28 * alpha)),
+                    1.0,
+                );
+            }
+            ButtonKind::Ghost => {
+                let bg = p
+                    .bg_widget_hover
+                    .mul_alpha((state.hover_t * 0.55 + state.active_t * 0.25) * alpha);
+                if bg.a > 0.01 {
+                    canvas.fill_round_rect(rect, rad, Paint::Solid(bg));
+                }
+            }
+            ButtonKind::Default => {
+                let top = p
+                    .bg_widget
+                    .lerp(p.bg_widget_hover, state.hover_t)
+                    .lerp(Color::WHITE, 0.05)
+                    .mul_alpha(alpha);
+                let bot = p
+                    .bg_widget
+                    .lerp(p.bg_widget_active, 0.45 + state.active_t * 0.45)
+                    .mul_alpha(alpha);
+                canvas.fill_round_rect(
+                    rect,
+                    rad,
+                    Paint::linear_gradient(rect.x, rect.y, rect.x, rect.bottom(), top, bot),
+                );
+                let bcol = if state.hovered || state.focused {
+                    p.accent.with_alpha(0.65 * alpha)
+                } else {
+                    Color::rgba(0.80, 0.90, 1.0, 0.22 * alpha)
+                };
+                canvas.stroke_round_rect(rect, rad, Paint::Solid(bcol), 1.0);
+            }
+        }
+
+        let fg = match kind {
+            ButtonKind::Primary | ButtonKind::Danger => Color::WHITE,
+            _ => p.text,
+        }
+        .mul_alpha(alpha);
+        canvas.save();
+        canvas.set_font_id(m.font_id);
+        canvas.set_text_align(TextAlign::Center);
+        canvas.set_text_baseline(TextBaseline::Middle);
+        canvas.draw_text(label, rect.center().x, rect.center().y, m.font_size, fg);
+        canvas.restore();
+    }
+
+    fn paint_slider(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        frac: f32,
+        label_val: (&str, &str),
+        state: WidgetState,
+        theme: &Theme,
+    ) {
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let alpha = if state.disabled { 0.45 } else { 1.0 };
+        let (label, val_txt) = label_val;
+        let f = frac.clamp(0.0, 1.0);
+
+        let top_y = rect.y + 8.0;
+        canvas.save();
+        canvas.set_font_id(m.font_id);
+        canvas.set_text_baseline(TextBaseline::Middle);
+        canvas.set_text_align(TextAlign::Left);
+        canvas.draw_text(
+            label,
+            rect.x,
+            top_y,
+            m.font_size - 0.5,
+            p.text.mul_alpha(alpha),
+        );
+        canvas.set_text_align(TextAlign::Right);
+        canvas.draw_text(
+            val_txt,
+            rect.right(),
+            top_y,
+            m.font_size - 0.5,
+            p.accent.mul_alpha(alpha),
+        );
+        canvas.restore();
+
+        let track_h = 8.0f32;
+        let track_y = rect.bottom() - 10.0;
+        let track = Rect::new(rect.x, track_y - track_h * 0.5, rect.width, track_h);
+        canvas.fill_round_rect(
+            track,
+            track_h * 0.5,
+            Paint::Solid(p.bg_input.mul_alpha(alpha)),
+        );
+        canvas.stroke_round_rect(
+            track,
+            track_h * 0.5,
+            Paint::Solid(Color::rgba(0.8, 0.9, 1.0, 0.14 * alpha)),
+            1.0,
+        );
+
+        let fill_w = (track.width * f).max(track_h * 0.5);
+        if f > 0.002 {
+            canvas.fill_round_rect(
+                Rect::new(track.x, track.y, fill_w, track_h),
+                track_h * 0.5,
+                Paint::linear_gradient(
+                    track.x,
+                    track.y,
+                    track.right(),
+                    track.y,
+                    p.accent.mul_alpha(alpha),
+                    p.accent_hover.mul_alpha(alpha),
+                ),
+            );
+        }
+
+        let thumb_x = track.x + track.width * f;
+        let r = 8.0 + state.hover_t * 1.4 + state.active_t * 0.8;
+        // Luminous halo + concentric jewel thumb
+        canvas.fill_circle(
+            thumb_x,
+            track_y,
+            r + 5.0,
+            Paint::Solid(p.accent.with_alpha((0.18 + state.hover_t * 0.18) * alpha)),
+        );
+        canvas.fill_circle(
+            thumb_x,
+            track_y,
+            r,
+            Paint::Solid(Color::WHITE.mul_alpha(alpha)),
+        );
+        canvas.fill_circle(
+            thumb_x,
+            track_y,
+            r * 0.48,
+            Paint::Solid(p.accent.mul_alpha(alpha)),
+        );
+    }
+
+    fn paint_focus_ring(&self, canvas: &mut Canvas, rect: Rect, radius: f32, theme: &Theme) {
+        let p = &theme.palette;
+        let outer = rect.inset(-2.5);
+        let r = (radius + 2.5).min(outer.height * 0.5);
+        canvas.stroke_round_rect(
+            outer.inset(-1.5),
+            r + 1.5,
+            Paint::Solid(p.accent.with_alpha(0.24)),
+            4.5,
+        );
+        canvas.stroke_round_rect(
+            outer,
+            r,
+            Paint::linear_gradient(
+                outer.x,
+                outer.y,
+                outer.right(),
+                outer.bottom(),
+                p.accent.lerp(Color::WHITE, 0.35),
+                p.accent_hover,
+            ),
+            1.7,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom Style 2: Luxury (奢华) — Royal Obsidian Velvet & Gilded Art Deco Gold
+// ---------------------------------------------------------------------------
+
+fn luxury_theme() -> Theme {
+    let mut t = Theme::dark();
+    t.palette.bg_panel_top = Color::rgba(0.095, 0.072, 0.068, 0.97);
+    t.palette.bg_panel_bottom = Color::rgba(0.052, 0.038, 0.038, 0.98);
+    t.palette.bg_window = Color::rgba(0.085, 0.064, 0.058, 0.98);
+    t.palette.bg_titlebar = Color::rgba(0.145, 0.105, 0.082, 0.99);
+    t.palette.bg_input = Color::rgba(0.04, 0.03, 0.028, 0.96);
+    t.palette.bg_widget = Color::rgba(0.14, 0.105, 0.085, 0.96);
+    t.palette.bg_widget_hover = Color::rgba(0.21, 0.16, 0.12, 0.98);
+    t.palette.bg_widget_active = Color::rgba(0.11, 0.08, 0.062, 0.98);
+    t.palette.accent = Color::hex(0xE8B959);
+    t.palette.accent_hover = Color::hex(0xFDE68A);
+    t.palette.accent_active = Color::hex(0xB47B24);
+    t.palette.border = Color::rgba(0.90, 0.72, 0.36, 0.58);
+    t.palette.border_focus = Color::hex(0xFDE68A);
+    t.palette.text = Color::hex(0xFDF6E3);
+    t.palette.text_muted = Color::rgba(0.84, 0.74, 0.56, 0.88);
+    t.palette.text_on_accent = Color::hex(0x1A1005);
+    t.palette.success = Color::hex(0x34D399);
+    t.palette.warning = Color::hex(0xF59E0B);
+    t.palette.danger = Color::hex(0xBE123C);
+    t.palette.shadow = Color::rgba(0.0, 0.0, 0.0, 0.62);
+    t.metrics.corner_radius = 2.0;
+    t.metrics.panel_radius = 3.0;
+    t.metrics.border_width = 1.4;
+    t.metrics.shadow_blur = 24.0;
+    t.metrics.popup_anim_speed = 16.0;
+    t
+}
+
+fn draw_gold_diamond(canvas: &mut Canvas, cx: f32, cy: f32, r: f32, fill: Color, stroke: Color) {
+    let mut d = Path::new();
+    d.polygon(&[
+        Vec2::new(cx, cy - r),
+        Vec2::new(cx + r, cy),
+        Vec2::new(cx, cy + r),
+        Vec2::new(cx - r, cy),
+    ]);
+    canvas.fill_path(&d, Paint::Solid(fill));
+    if stroke.a > 0.01 {
+        canvas.stroke_path(&d, Paint::Solid(stroke), &StrokeStyle::new(1.0));
+    }
+}
+
+fn draw_art_deco_corners(canvas: &mut Canvas, rect: Rect, gold: Color, bright: Color) {
+    let len = 13.0f32.min(rect.width * 0.2).min(rect.height * 0.2);
+    let ins = 4.0f32;
+    let x0 = rect.x + ins;
+    let y0 = rect.y + ins;
+    let x1 = rect.right() - ins;
+    let y1 = rect.bottom() - ins;
+    let st = StrokeStyle::new(1.6);
+
+    // 4 ornate corner L-brackets
+    let mut p = Path::new();
+    p.move_to(x0, y0 + len);
+    p.line_to(x0, y0);
+    p.line_to(x0 + len, y0);
+    canvas.stroke_path(&p, Paint::Solid(bright), &st);
+
+    let mut p2 = Path::new();
+    p2.move_to(x1 - len, y0);
+    p2.line_to(x1, y0);
+    p2.line_to(x1, y0 + len);
+    canvas.stroke_path(&p2, Paint::Solid(bright), &st);
+
+    let mut p3 = Path::new();
+    p3.move_to(x0, y1 - len);
+    p3.line_to(x0, y1);
+    p3.line_to(x0 + len, y1);
+    canvas.stroke_path(&p3, Paint::Solid(gold), &st);
+
+    let mut p4 = Path::new();
+    p4.move_to(x1 - len, y1);
+    p4.line_to(x1, y1);
+    p4.line_to(x1, y1 - len);
+    canvas.stroke_path(&p4, Paint::Solid(gold), &st);
+
+    // Tiny corner diamonds
+    draw_gold_diamond(canvas, x0 + 3.5, y0 + 3.5, 2.6, bright, Color::TRANSPARENT);
+    draw_gold_diamond(canvas, x1 - 3.5, y0 + 3.5, 2.6, bright, Color::TRANSPARENT);
+    draw_gold_diamond(canvas, x0 + 3.5, y1 - 3.5, 2.4, gold, Color::TRANSPARENT);
+    draw_gold_diamond(canvas, x1 - 3.5, y1 - 3.5, 2.4, gold, Color::TRANSPARENT);
+}
+
+struct LuxuryPainter;
+
+impl StylePainter for LuxuryPainter {
+    fn paint_panel(&self, canvas: &mut Canvas, rect: Rect, theme: &Theme, title: Option<&str>) {
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let gold = p.accent;
+        let bright = p.accent_hover;
+
+        canvas.draw_shadow(
+            Rect::new(rect.x, rect.y + 8.0, rect.width, rect.height),
+            m.panel_radius,
+            m.shadow_blur,
+            p.shadow,
+        );
+        // Deep royal obsidian velvet vertical gradient
+        canvas.fill_round_rect(
+            rect,
+            m.panel_radius,
+            Paint::linear_gradient(
+                rect.x,
+                rect.y,
+                rect.x,
+                rect.bottom(),
+                p.bg_panel_top,
+                p.bg_panel_bottom,
+            ),
+        );
+        // Double gilded frame (outer brushed gold + inner hairline champagne rule)
+        canvas.stroke_round_rect(
+            rect,
+            m.panel_radius,
+            Paint::linear_gradient(
+                rect.x,
+                rect.y,
+                rect.right(),
+                rect.bottom(),
+                bright,
+                p.accent_active,
+            ),
+            1.6,
+        );
+        if rect.width > 24.0 && rect.height > 24.0 {
+            canvas.stroke_round_rect(
+                rect.inset(4.0),
+                1.0,
+                Paint::Solid(gold.with_alpha(0.30)),
+                0.9,
+            );
+            draw_art_deco_corners(canvas, rect, gold.with_alpha(0.85), bright);
+        }
+
+        if let Some(t) = title {
+            let bar_h = m.titlebar_height;
+            let mid_y = rect.y + bar_h * 0.52;
+            // Subtle gilded title band
+            canvas.fill_rect(
+                Rect::new(
+                    rect.x + 5.0,
+                    rect.y + 5.0,
+                    (rect.width - 10.0).max(1.0),
+                    bar_h - 4.0,
+                ),
+                Paint::linear_gradient(
+                    rect.x,
+                    rect.y,
+                    rect.right(),
+                    rect.y,
+                    Color::TRANSPARENT,
+                    gold.with_alpha(0.11),
+                ),
+            );
+            draw_gold_diamond(canvas, rect.x + 20.0, mid_y, 4.2, bright, p.accent_active);
+            canvas.save();
+            canvas.set_font_id(m.font_id);
+            canvas.set_text_align(TextAlign::Left);
+            canvas.set_text_baseline(TextBaseline::Middle);
+            canvas.draw_text(t, rect.x + 31.0, mid_y, m.heading_size - 0.5, bright);
+            canvas.restore();
+            // Double ornate divider under title
+            let dy = rect.y + bar_h + 1.0;
+            canvas.draw_line(
+                rect.x + 12.0,
+                dy,
+                rect.right() - 12.0,
+                dy,
+                gold.with_alpha(0.55),
+                1.1,
+            );
+            canvas.draw_line(
+                rect.x + 18.0,
+                dy + 2.5,
+                rect.right() - 18.0,
+                dy + 2.5,
+                gold.with_alpha(0.22),
+                0.8,
+            );
+        }
+    }
+
+    fn paint_window(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        title: &str,
+        collapsed: bool,
+        focused: bool,
+        theme: &Theme,
+    ) {
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let gold = p.accent;
+        let bright = p.accent_hover;
+        canvas.draw_shadow(
+            Rect::new(rect.x, rect.y + 10.0, rect.width, rect.height),
+            m.panel_radius,
+            28.0,
+            p.shadow,
+        );
+        canvas.fill_round_rect(
+            rect,
+            m.panel_radius,
+            Paint::linear_gradient(
+                rect.x,
+                rect.y,
+                rect.x,
+                rect.bottom(),
+                p.bg_window,
+                p.bg_panel_bottom,
+            ),
+        );
+        let tb_h = m.titlebar_height.min(rect.height);
+        canvas.fill_rect(
+            Rect::new(rect.x + 1.0, rect.y + 1.0, rect.width - 2.0, tb_h),
+            Paint::linear_gradient(
+                rect.x,
+                rect.y,
+                rect.right(),
+                rect.y,
+                p.bg_titlebar,
+                Color::rgba(0.22, 0.16, 0.10, 0.98),
+            ),
+        );
+        let dy = rect.y + tb_h * 0.5;
+        draw_gold_diamond(
+            canvas,
+            rect.x + 16.0,
+            dy,
+            4.0,
+            if collapsed { gold } else { bright },
+            p.accent_active,
+        );
+        canvas.save();
+        canvas.set_font_id(m.font_id);
+        canvas.set_text_align(TextAlign::Left);
+        canvas.set_text_baseline(TextBaseline::Middle);
+        canvas.draw_text(title, rect.x + 28.0, dy, m.font_size + 0.5, bright);
+        canvas.restore();
+        if !collapsed {
+            canvas.draw_line(
+                rect.x + 8.0,
+                rect.y + tb_h,
+                rect.right() - 8.0,
+                rect.y + tb_h,
+                gold.with_alpha(0.65),
+                1.2,
+            );
+        }
+        canvas.stroke_round_rect(
+            rect,
+            m.panel_radius,
+            Paint::Solid(if focused { bright } else { gold }),
+            if focused { 2.0 } else { 1.4 },
+        );
+        if rect.height > 40.0 {
+            draw_art_deco_corners(canvas, rect, gold, bright);
+        }
+    }
+
+    fn paint_button(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        label: &str,
+        kind: ButtonKind,
+        state: WidgetState,
+        theme: &Theme,
+    ) {
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let alpha = if state.disabled { 0.45 } else { 1.0 };
+        let rad = m.corner_radius;
+
+        match kind {
+            ButtonKind::Primary => {
+                // Brushed champagne-to-burnished metallic gold button
+                let top = p
+                    .accent_hover
+                    .lerp(Color::WHITE, state.hover_t * 0.22)
+                    .mul_alpha(alpha);
+                let bot = p
+                    .accent_active
+                    .lerp(p.accent, state.hover_t * 0.35 - state.active_t * 0.25)
+                    .mul_alpha(alpha);
+                canvas.fill_round_rect(
+                    rect,
+                    rad,
+                    Paint::linear_gradient(rect.x, rect.y, rect.x, rect.bottom(), top, bot),
+                );
+                canvas.stroke_round_rect(
+                    rect,
+                    rad,
+                    Paint::Solid(p.accent_hover.mul_alpha(alpha)),
+                    1.3,
+                );
+                canvas.stroke_round_rect(
+                    rect.inset(2.5),
+                    1.0,
+                    Paint::Solid(Color::rgba(1.0, 0.96, 0.82, 0.45 * alpha)),
+                    0.8,
+                );
+            }
+            ButtonKind::Danger => {
+                // Royal crimson velvet with gilded trim
+                let top = Color::hex(0x9F1239)
+                    .lerp(Color::hex(0xE11D48), state.hover_t)
+                    .mul_alpha(alpha);
+                let bot = Color::hex(0x4C0519).mul_alpha(alpha);
+                canvas.fill_round_rect(
+                    rect,
+                    rad,
+                    Paint::linear_gradient(rect.x, rect.y, rect.x, rect.bottom(), top, bot),
+                );
+                canvas.stroke_round_rect(
+                    rect,
+                    rad,
+                    Paint::Solid(p.accent.with_alpha(0.8 * alpha)),
+                    1.2,
+                );
+            }
+            ButtonKind::Ghost => {
+                let bg = p.accent.with_alpha(state.hover_t * 0.16 * alpha);
+                if bg.a > 0.01 {
+                    canvas.fill_round_rect(rect, rad, Paint::Solid(bg));
+                }
+            }
+            ButtonKind::Default => {
+                let top = p
+                    .bg_widget
+                    .lerp(p.bg_widget_hover, state.hover_t)
+                    .mul_alpha(alpha);
+                let bot = p
+                    .bg_input
+                    .lerp(p.bg_widget, 0.55 - state.active_t * 0.35)
+                    .mul_alpha(alpha);
+                canvas.fill_round_rect(
+                    rect,
+                    rad,
+                    Paint::linear_gradient(rect.x, rect.y, rect.x, rect.bottom(), top, bot),
+                );
+                let bcol = p
+                    .accent
+                    .lerp(p.accent_hover, state.hover_t)
+                    .mul_alpha((0.55 + state.hover_t * 0.4) * alpha);
+                canvas.stroke_round_rect(rect, rad, Paint::Solid(bcol), 1.1);
+                if rect.width > 44.0 {
+                    canvas.stroke_round_rect(
+                        rect.inset(2.5),
+                        1.0,
+                        Paint::Solid(p.accent.with_alpha(0.18 * alpha)),
+                        0.7,
+                    );
+                }
+            }
+        }
+
+        let fg = match kind {
+            ButtonKind::Primary => p.text_on_accent,
+            ButtonKind::Danger => p.accent_hover,
+            _ => p.text.lerp(p.accent_hover, state.hover_t * 0.5),
+        }
+        .mul_alpha(alpha);
+        canvas.save();
+        canvas.set_font_id(m.font_id);
+        canvas.set_text_align(TextAlign::Center);
+        canvas.set_text_baseline(TextBaseline::Middle);
+        canvas.draw_text(label, rect.center().x, rect.center().y, m.font_size, fg);
+        canvas.restore();
+    }
+
+    fn paint_slider(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        frac: f32,
+        label_val: (&str, &str),
+        state: WidgetState,
+        theme: &Theme,
+    ) {
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let alpha = if state.disabled { 0.45 } else { 1.0 };
+        let (label, val_txt) = label_val;
+        let f = frac.clamp(0.0, 1.0);
+
+        let top_y = rect.y + 8.0;
+        canvas.save();
+        canvas.set_font_id(m.font_id);
+        canvas.set_text_baseline(TextBaseline::Middle);
+        canvas.set_text_align(TextAlign::Left);
+        canvas.draw_text(
+            label,
+            rect.x,
+            top_y,
+            m.font_size - 0.5,
+            p.text.mul_alpha(alpha),
+        );
+        canvas.set_text_align(TextAlign::Right);
+        canvas.draw_text(
+            val_txt,
+            rect.right(),
+            top_y,
+            m.font_size - 0.5,
+            p.accent_hover.mul_alpha(alpha),
+        );
+        canvas.restore();
+
+        // Engraved gilded groove
+        let track_h = 5.0f32;
+        let track_y = rect.bottom() - 10.0;
+        let track = Rect::new(rect.x, track_y - track_h * 0.5, rect.width, track_h);
+        canvas.fill_rect(track, Paint::Solid(p.bg_input.mul_alpha(alpha)));
+        canvas.stroke_rect(track, Paint::Solid(p.accent.with_alpha(0.45 * alpha)), 1.0);
+
+        let fill_w = track.width * f;
+        if fill_w > 1.0 {
+            canvas.fill_rect(
+                Rect::new(track.x, track.y, fill_w, track_h),
+                Paint::linear_gradient(
+                    track.x,
+                    track.y,
+                    track.right(),
+                    track.y,
+                    p.accent_active.mul_alpha(alpha),
+                    p.accent_hover.mul_alpha(alpha),
+                ),
+            );
+        }
+
+        // Diamond-cut golden thumb instead of a plain circle!
+        let thumb_x = track.x + track.width * f;
+        let dr = 7.5 + state.hover_t * 1.4 + state.active_t * 0.8;
+        if state.hovered || state.active {
+            draw_gold_diamond(
+                canvas,
+                thumb_x,
+                track_y,
+                dr + 3.5,
+                p.accent.with_alpha(0.24 * alpha),
+                Color::TRANSPARENT,
+            );
+        }
+        draw_gold_diamond(
+            canvas,
+            thumb_x,
+            track_y,
+            dr,
+            p.accent_hover.mul_alpha(alpha),
+            p.accent_active.mul_alpha(alpha),
+        );
+        draw_gold_diamond(
+            canvas,
+            thumb_x,
+            track_y,
+            dr * 0.42,
+            Color::hex(0xFFFBEB).mul_alpha(alpha),
+            Color::TRANSPARENT,
+        );
+    }
+
+    fn paint_checkbox(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        label: &str,
+        checked: bool,
+        state: WidgetState,
+        theme: &Theme,
+    ) {
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let alpha = if state.disabled { 0.45 } else { 1.0 };
+        let cx = rect.x + 9.5;
+        let cy = rect.center().y;
+        // Rotated gold diamond jewel checkbox
+        draw_gold_diamond(
+            canvas,
+            cx,
+            cy,
+            8.5,
+            if checked {
+                p.accent.mul_alpha(alpha)
+            } else {
+                p.bg_input.mul_alpha(alpha)
+            },
+            p.accent_hover
+                .mul_alpha((0.7 + state.hover_t * 0.3) * alpha),
+        );
+        if checked {
+            draw_gold_diamond(
+                canvas,
+                cx,
+                cy,
+                4.2,
+                Color::hex(0xFFFBEB).mul_alpha(alpha),
+                Color::TRANSPARENT,
+            );
+        }
+        canvas.save();
+        canvas.set_font_id(m.font_id);
+        canvas.set_text_align(TextAlign::Left);
+        canvas.set_text_baseline(TextBaseline::Middle);
+        canvas.draw_text(
+            label,
+            rect.x + 26.0,
+            cy,
+            m.font_size,
+            p.text.mul_alpha(alpha),
+        );
+        canvas.restore();
+    }
+
+    fn paint_combo_popup(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        items: &[String],
+        selection: (usize, Option<usize>),
+        open_t: f32,
+        theme: &Theme,
+    ) {
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let t = open_t.clamp(0.0, 1.0);
+        if t <= 0.005 {
+            return;
+        }
+        let (selected, hovered) = selection;
+        let anim_h = (rect.height * (0.25 + 0.75 * t)).max(8.0);
+        let anim_r = Rect::new(rect.x, rect.y, rect.width, anim_h);
+
+        canvas.draw_shadow(
+            Rect::new(anim_r.x, anim_r.y + 6.0, anim_r.width, anim_r.height),
+            m.corner_radius,
+            18.0,
+            p.shadow.mul_alpha(t),
+        );
+        canvas.fill_round_rect(
+            anim_r,
+            m.corner_radius,
+            Paint::linear_gradient(
+                anim_r.x,
+                anim_r.y,
+                anim_r.x,
+                anim_r.bottom(),
+                p.bg_titlebar.mul_alpha(t),
+                p.bg_panel_bottom.mul_alpha(t),
+            ),
+        );
+
+        let pad = 4.0f32;
+        let row_h = m.row_height - 2.0;
+        canvas.save();
+        canvas.clip_rect(anim_r.inset(2.0));
+        for (i, opt) in items.iter().enumerate() {
+            let r = Rect::new(
+                rect.x + pad,
+                rect.y + pad + (i as f32) * row_h,
+                rect.width - pad * 2.0,
+                row_h,
+            );
+            let hov = hovered == Some(i);
+            if hov || i == selected {
+                canvas.fill_rect(
+                    r,
+                    Paint::linear_gradient(
+                        r.x,
+                        r.y,
+                        r.right(),
+                        r.y,
+                        p.accent.with_alpha((if hov { 0.34 } else { 0.16 }) * t),
+                        Color::TRANSPARENT,
+                    ),
+                );
+                draw_gold_diamond(
+                    canvas,
+                    r.x + 6.0,
+                    r.center().y,
+                    2.6,
+                    p.accent_hover.mul_alpha(t),
+                    Color::TRANSPARENT,
+                );
+            }
+            canvas.save();
+            canvas.set_font_id(m.font_id);
+            canvas.set_text_align(TextAlign::Left);
+            canvas.set_text_baseline(TextBaseline::Middle);
+            let col = if i == selected || hov {
+                p.accent_hover
+            } else {
+                p.text
+            }
+            .mul_alpha(t);
+            canvas.draw_text(opt, r.x + 14.0, r.center().y, m.font_size, col);
+            canvas.restore();
+        }
+        canvas.restore();
+
+        canvas.stroke_round_rect(
+            anim_r,
+            m.corner_radius,
+            Paint::Solid(p.accent.mul_alpha(t)),
+            1.5,
+        );
+        if anim_r.height > 14.0 {
+            canvas.stroke_round_rect(
+                anim_r.inset(3.0),
+                1.0,
+                Paint::Solid(p.accent_hover.with_alpha(0.32 * t)),
+                0.8,
+            );
+        }
+    }
+
+    fn paint_focus_ring(&self, canvas: &mut Canvas, rect: Rect, _radius: f32, theme: &Theme) {
+        let p = &theme.palette;
+        let outer = rect.inset(-2.5);
+        canvas.stroke_round_rect(outer, 2.0, Paint::Solid(p.accent_hover), 1.6);
+        draw_gold_diamond(
+            canvas,
+            outer.x,
+            outer.y,
+            2.8,
+            p.accent_hover,
+            p.accent_active,
+        );
+        draw_gold_diamond(
+            canvas,
+            outer.right(),
+            outer.y,
+            2.8,
+            p.accent_hover,
+            p.accent_active,
+        );
+        draw_gold_diamond(
+            canvas,
+            outer.x,
+            outer.bottom(),
+            2.8,
+            p.accent_hover,
+            p.accent_active,
+        );
+        draw_gold_diamond(
+            canvas,
+            outer.right(),
+            outer.bottom(),
+            2.8,
+            p.accent_hover,
+            p.accent_active,
+        );
+    }
+}
+
+fn apply_style(ui_ctx: &mut Context, idx: usize) {
+    match idx {
+        1 => {
+            ui_ctx.set_theme(Theme::light());
+            ui_ctx.set_painter(DefaultPainter);
+        }
+        2 => {
+            ui_ctx.set_theme(refined_theme());
+            ui_ctx.set_painter(RefinedPainter);
+        }
+        3 => {
+            ui_ctx.set_theme(luxury_theme());
+            ui_ctx.set_painter(LuxuryPainter);
+        }
+        _ => {
+            ui_ctx.set_theme(Theme::dark());
+            ui_ctx.set_painter(DefaultPainter);
+        }
+    }
+}
+
+fn build_studio_ui(
+    ui_ctx: &mut Context,
+    renderer: &CanvasRenderer,
+    size: (f32, f32),
+    dt: f32,
+    t: f32,
+    fps: f32,
+    st: &mut StudioState,
+) {
+    let (w, h) = size;
+    if st.applied_style != st.theme_idx {
+        apply_style(ui_ctx, st.theme_idx);
+        st.applied_style = st.theme_idx;
+    }
+
+    let style_idx = st.theme_idx;
+
+    ui_ctx.run_with_fonts(w, h, dt, renderer.fonts(), |ui| {
+        // Style-matched full-viewport backdrop
+        ui.paint_background(|canvas, rect| {
+            if style_idx == 1 {
+                // Minimal Light: clean flat studio gray
+                canvas.fill_rect(rect, Paint::Solid(Color::hex(0xEDF1F7)));
+            } else if style_idx == 2 {
+                // Refined: deep sapphire aurora backdrop with soft ambient glow orbs
+                canvas.fill_rect(
+                    rect,
+                    Paint::linear_gradient(
+                        rect.x,
+                        rect.y,
+                        rect.right(),
+                        rect.bottom(),
+                        Color::hex(0x0B1124),
+                        Color::hex(0x060914),
+                    ),
+                );
+                canvas.fill_circle(
+                    rect.width * 0.22,
+                    rect.height * 0.20,
+                    rect.width * 0.34,
+                    Paint::radial_gradient(
+                        rect.width * 0.22,
+                        rect.height * 0.20,
+                        rect.width * 0.34,
+                        Color::rgba(0.18, 0.56, 0.96, 0.16),
+                        Color::TRANSPARENT,
+                    ),
+                );
+                canvas.fill_circle(
+                    rect.width * 0.80,
+                    rect.height * 0.78,
+                    rect.width * 0.32,
+                    Paint::radial_gradient(
+                        rect.width * 0.80,
+                        rect.height * 0.78,
+                        rect.width * 0.32,
+                        Color::rgba(0.50, 0.36, 0.96, 0.14),
+                        Color::TRANSPARENT,
+                    ),
+                );
+            } else if style_idx == 3 {
+                // Luxury: deep royal obsidian & warm burgundy-gold chandelier glow + Art Deco
+                // filigree lines
+                canvas.fill_rect(
+                    rect,
+                    Paint::linear_gradient(
+                        rect.x,
+                        rect.y,
+                        rect.x,
+                        rect.bottom(),
+                        Color::hex(0x140D0B),
+                        Color::hex(0x070404),
+                    ),
+                );
+                canvas.fill_circle(
+                    rect.width * 0.5,
+                    rect.height * 0.12,
+                    rect.width * 0.45,
+                    Paint::radial_gradient(
+                        rect.width * 0.5,
+                        rect.height * 0.12,
+                        rect.width * 0.45,
+                        Color::rgba(0.88, 0.65, 0.24, 0.13),
+                        Color::TRANSPARENT,
+                    ),
+                );
+                canvas.draw_line(
+                    0.0,
+                    rect.height * 0.5,
+                    rect.width,
+                    rect.height * 0.5,
+                    Color::rgba(0.88, 0.68, 0.30, 0.06),
+                    1.0,
+                );
+            } else {
+                // Minimal Dark: clean neutral charcoal
+                canvas.fill_rect(rect, Paint::Solid(Color::hex(0x0B0D12)));
+            }
+        });
+
+        // Top toolbar
+        let pad = 16.0f32;
+        let top_rect = Rect::new(pad, pad, w - pad * 2.0, 54.0);
+        ui.panel("toolbar", top_rect, None, |ui| {
+            ui.row_spaced(10.0, |ui| {
+                ui.heading("FERO IMUI STUDIO");
+                ui.add_space(4.0);
+                ui.muted("Style:");
+                let styles = [
+                    ("Dark", 64.0f32),
+                    ("Light", 64.0f32),
+                    ("Refined", 78.0f32),
+                    ("Luxury", 76.0f32),
+                ];
+                for (i, &(name, bw)) in styles.iter().enumerate() {
+                    let kind = if st.theme_idx == i {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Default
+                    };
+                    if ui.button_styled(name, kind, Some(bw)).clicked {
+                        st.theme_idx = i;
+                    }
+                }
+                if ui
+                    .button_styled(
+                        if st.show_mixer_win {
+                            "Hide Popup"
+                        } else {
+                            "Floating Win"
+                        },
+                        if st.show_mixer_win {
+                            ButtonKind::Primary
+                        } else {
+                            ButtonKind::Default
+                        },
+                        Some(102.0),
+                    )
+                    .clicked
+                {
+                    st.show_mixer_win = !st.show_mixer_win;
+                }
+                ui.badge(&format!("{:.0} FPS", fps), ui.theme().palette.success);
+                ui.badge(
+                    if st.glow_enabled {
+                        "BLOOM ON"
+                    } else {
+                        "BLOOM OFF"
+                    },
+                    ui.theme().palette.accent,
+                );
+            });
+        });
+
+        let body_y = top_rect.bottom() + 14.0;
+        let body_h = (h - body_y - pad).max(140.0);
+        let avail_w = (w - pad * 2.0 - 28.0).max(120.0);
+        let left_w = (avail_w * 0.26).min(310.0);
+        let right_w = (avail_w * 0.25).min(290.0);
+        let center_w = (avail_w - left_w - right_w).max(60.0);
+        let center_x = pad + left_w + 14.0;
+
+        // Left Panel: Responsive Scene & Hero Inspector (auto-scrolls when window is short)
+        let left_rect = Rect::new(pad, body_y, left_w, body_h);
+        ui.panel("inspector", left_rect, Some("INSPECTOR"), |ui| {
+            ui.tabs(
+                "insp_tabs",
+                &["Hero", "Notes", "Data", "Audio"],
+                &mut st.inspector_tab,
+            );
+            ui.add_space(4.0);
+            let scroll_h = ui.available_rect().height.max(80.0);
+            ui.scroll_area("insp_scroll", scroll_h, |ui| {
+                if st.inspector_tab == 0 {
+                    ui.muted("Hero Name (IME & Drag-Select)");
+                    ui.text_input("hero_name", "Enter hero name...", &mut st.hero_name);
+                    ui.muted("Class");
+                    let classes = ["Vanguard", "Arcanist", "Ranger", "Chronomancer"];
+                    ui.combo_box("hero_class", &classes, &mut st.hero_class);
+                    ui.separator();
+
+                    ui.slider("Health", &mut st.hp, 0.0, 1.0);
+                    ui.slider("Experience", &mut st.xp, 0.0, 1.0);
+                    ui.separator();
+
+                    ui.collapsing("Star Relic Geometry", true, |ui| {
+                        ui.slider_int("Star Points", &mut st.star_points, 3, 10);
+                        ui.drag_value("Spin Speed", &mut st.rot_speed, 0.02, 0.0, 5.0);
+                        ui.color_edit("Relic Color", &mut st.star_color);
+                        ui.toggle("Additive Glow", &mut st.glow_enabled);
+                        ui.checkbox("Orbital Ring", &mut st.show_orbit);
+                        ui.checkbox("EvenOdd Hollow Core", &mut st.hollow_core);
+                    });
+
+                    ui.add_space(6.0);
+                    ui.row(|ui| {
+                        let save_resp = ui.primary_button("Save Preset");
+                        if save_resp.clicked {
+                            st.toast_text = format!("Preset Saved: {}", st.hero_name);
+                            st.toast_timer = 2.0;
+                        }
+                        ui.tooltip(&save_resp, "Stores the current hero & visual preset");
+                        if ui.danger_button("Reset").clicked {
+                            st.show_reset_modal = true;
+                        }
+                    });
+                } else if st.inspector_tab == 1 {
+                    ui.muted("Auto-Wrapped Description");
+                    ui.label_wrapped(
+                        "Drag across text to select substrings, press Tab/Shift+Tab to cycle focus, or use Chinese/Japanese IME inline!",
+                    );
+                    ui.separator();
+                    ui.muted("Multi-Line Editor (IME + Drag Select)");
+                    ui.text_area("hero_notes", "Write notes...", &mut st.hero_notes, 150.0);
+                    ui.separator();
+                    ui.slider("Camera FOV", &mut st.fov, 45.0, 110.0);
+                    ui.toggle("VSync Lock", &mut st.vsync);
+                    ui.muted("Render Quality");
+                    let quals = ["Low", "Medium", "High", "Ultra"];
+                    for (i, &q) in quals.iter().enumerate() {
+                        if ui.radio(q, st.quality == i).clicked {
+                            st.quality = i;
+                        }
+                    }
+                } else if st.inspector_tab == 2 {
+                    ui.muted("Virtualized 10,000-Row Table");
+                    let cols = [
+                        TableColumn::new("#", 46.0),
+                        TableColumn::flex("Entity"),
+                        TableColumn::new("Power", 58.0),
+                    ];
+                    let tbl_h = (scroll_h - 140.0).clamp(160.0, 320.0);
+                    ui.table("loot_table", &cols, 10000, 24.0, tbl_h, |ui, row, col| {
+                        if col == 0 {
+                            ui.muted(&format!("{:04}", row + 1));
+                        } else if col == 1 {
+                            ui.label(&format!("Relic #{}", row + 1));
+                        } else {
+                            let pw = 100 + ((row * 37) % 900);
+                            ui.label_colored(&format!("{}", pw), ui.theme().palette.accent);
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.muted("Virtual List (50,000 Events)");
+                    ui.virtual_list("vlog", 50000, 22.0, 100.0, |ui, row| {
+                        ui.muted(&format!("[{:05}]", row));
+                        ui.label(&format!("Tick event #{}", row + 1));
+                    });
+                } else {
+                    ui.slider("Master Volume", &mut st.volume, 0.0, 1.0);
+                    ui.progress_bar(st.volume, &format!("Output {:.0}%", st.volume * 100.0));
+                    ui.separator();
+                    ui.muted("Audio Buses");
+                    ui.group("buses", |ui| {
+                        ui.badge("MASTER", ui.theme().palette.accent);
+                        ui.badge("MUSIC", ui.theme().palette.success);
+                        ui.badge("SFX", ui.theme().palette.warning);
+                    });
+                }
+            });
+        });
+
+        // Center Panel: Live Interactive Canvas Viewport + Draggable Vertical Splitter + Telemetry
+        let center_rect = Rect::new(center_x, body_y, center_w, body_h);
+        ui.panel(
+            "viewport",
+            center_rect,
+            Some("LIVE CANVAS VIEWPORT"),
+            |ui| {
+                let star_pts_n = st.star_points.clamp(3, 12) as usize;
+                let spin = t * st.rot_speed;
+                let star_col = st.star_color;
+                let glow = st.glow_enabled;
+                let orbit = st.show_orbit;
+                let hollow = st.hollow_core;
+                let hero_label = st.hero_name.clone();
+                let accent = ui.theme().palette.accent;
+                let border = ui.theme().palette.border;
+                let bg_in = ui.theme().palette.bg_input;
+                let hp = st.hp;
+                let xp = st.xp;
+                let rot_speed = st.rot_speed;
+
+                ui.split_vertical(
+                    "stage_split",
+                    &mut st.stage_split,
+                    90.0,
+                    |ui| {
+                        let av = ui.available_rect();
+                        ui.custom("stage", av.width, av.height.max(60.0), |canvas, r, resp| {
+                            canvas.fill_round_rect(r, 10.0, Paint::Solid(bg_in));
+                            canvas.stroke_round_rect(
+                                r,
+                                10.0,
+                                Paint::Solid(if resp.hovered { accent } else { border }),
+                                1.2,
+                            );
+
+                            let c = r.center();
+                            let rad_outer = ((r.width * 0.29).min(r.height * 0.32)).clamp(14.0, 92.0);
+                            let rad_inner = rad_outer * 0.44;
+
+                            if glow {
+                                canvas.save();
+                                canvas.set_blend_mode(BlendMode::Additive);
+                                canvas.fill_circle(
+                                    c.x,
+                                    c.y,
+                                    rad_outer * 1.45,
+                                    Paint::radial_gradient(
+                                        c.x,
+                                        c.y,
+                                        rad_outer * 1.45,
+                                        star_col.with_alpha(0.36),
+                                        Color::TRANSPARENT,
+                                    ),
+                                );
+                                canvas.restore();
+                            }
+
+                            if orbit {
+                                let mut orb = Path::new();
+                                orb.circle(c.x, c.y, rad_outer * 1.18);
+                                canvas.stroke_path(
+                                    &orb,
+                                    Paint::Solid(star_col.with_alpha(0.42)),
+                                    &StrokeStyle::new(1.5).with_dash(vec![8.0, 6.0], t * 24.0),
+                                );
+                            }
+
+                            canvas.save();
+                            canvas.translate(c.x, c.y);
+                            canvas.rotate(spin);
+                            let verts_n = star_pts_n * 2;
+                            let mut pts = Vec::with_capacity(verts_n);
+                            for i in 0..verts_n {
+                                let ang = -std::f32::consts::FRAC_PI_2
+                                    + ((i as f32) / (verts_n as f32)) * std::f32::consts::TAU;
+                                let rr = if (i & 1) == 0 { rad_outer } else { rad_inner };
+                                pts.push(Vec2::new(ang.cos() * rr, ang.sin() * rr));
+                            }
+                            let mut star = Path::new();
+                            star.polygon(&pts);
+                            if hollow {
+                                star.circle(0.0, 0.0, rad_inner * 0.45);
+                            }
+                            canvas.fill_path_with_rule(
+                                &star,
+                                Paint::linear_gradient(
+                                    -rad_outer,
+                                    -rad_outer,
+                                    rad_outer,
+                                    rad_outer,
+                                    star_col,
+                                    Color::MAGENTA,
+                                ),
+                                FillRule::EvenOdd,
+                            );
+                            canvas.stroke_path(
+                                &star,
+                                Paint::Solid(Color::WHITE.with_alpha(0.88)),
+                                &StrokeStyle::round(1.8),
+                            );
+                            canvas.restore();
+
+                            canvas.draw_text(
+                                &hero_label,
+                                r.x + 14.0,
+                                r.y + 12.0,
+                                14.0,
+                                Color::WHITE.with_alpha(0.9),
+                            );
+                        });
+                    },
+                    |ui| {
+                        ui.row(|ui| {
+                            ui.label("Hero Vitals");
+                            ui.add_space(12.0);
+                            ui.badge("LVL 42", ui.theme().palette.warning);
+                        });
+                        ui.with_accent(ui.theme().palette.danger, |ui| {
+                            ui.progress_bar(hp, &format!("HP {:.0} / 1000", hp * 1000.0));
+                        });
+                        ui.with_accent(ui.theme().palette.success, |ui| {
+                            ui.progress_bar(xp, &format!("XP {:.0}%", xp * 100.0));
+                        });
+
+                        ui.add_space(4.0);
+                        let rem = ui.available_rect();
+                        if rem.height > 64.0 {
+                            let mut wave = Vec::with_capacity(96);
+                            for i in 0..96 {
+                                let x = (i as f32) * 0.1 + t * (1.2 + rot_speed * 0.5);
+                                wave.push(50.0 + 26.0 * x.sin() + 12.0 * (x * 2.1).cos());
+                            }
+                            let c_theme = ChartTheme {
+                                y_range: Some((0.0, 100.0)),
+                                grid_lines: 2,
+                                label_color: ui.theme().palette.text_muted,
+                                ..ChartTheme::default()
+                            };
+                            let accent_c = star_col;
+                            ui.custom("mini_chart", rem.width, rem.height, |canvas, r, _| {
+                                let s = [LineSeries::new("Energy Flux", &wave, accent_c)];
+                                line_chart(canvas, r, &s, &c_theme);
+                            });
+                        }
+                    },
+                );
+            },
+        );
+
+        // Right Column: Responsive Docked Inventory Grid + Scrollable Quest Log
+        let right_x = center_rect.right() + 14.0;
+        let inv_h = (body_h * 0.46).clamp(80.0, (body_h - 94.0).max(80.0));
+        let quest_y = body_y + inv_h + 14.0;
+        let quest_h = (body_h - inv_h - 14.0).max(60.0);
+
+        ui.panel(
+            "inventory",
+            Rect::new(right_x, body_y, right_w, inv_h),
+            Some("INVENTORY GRID"),
+            |ui| {
+                ui.muted("Click to equip, right-click for menu:");
+                let items = [
+                    "Blade", "Orb", "Potion", "Ring", "Helm", "Boots", "Scroll", "Gem", "Shield",
+                    "Bow", "Key", "Relic",
+                ];
+                let inv_scroll_h = ui.available_rect().height.max(60.0);
+                let cell_h = ((inv_scroll_h - 24.0) / 4.0).clamp(32.0, 52.0);
+                ui.scroll_area("inv_scroll", inv_scroll_h, |ui| {
+                    ui.grid(3, cell_h, |ui| {
+                        for (i, &item) in items.iter().enumerate() {
+                            let kind = if st.selected_slot == i {
+                                ButtonKind::Primary
+                            } else {
+                                ButtonKind::Default
+                            };
+                            ui.push_id_index(i, |ui| {
+                                let r = ui.button_styled(item, kind, None);
+                                if r.clicked {
+                                    st.selected_slot = i;
+                                }
+                                if let Some(act) =
+                                    ui.context_menu(&r, &["Equip Slot", "Inspect", "Pin"])
+                                {
+                                    if act == 0 {
+                                        st.selected_slot = i;
+                                    }
+                                    let verbs = ["Equipped", "Inspected", "Pinned"];
+                                    st.toast_text = format!("{} {}", verbs[act], item);
+                                    st.toast_timer = 1.8;
+                                }
+                                ui.tooltip(&r, &format!("{} (Right-click for actions)", item));
+                            });
+                        }
+                    });
+                });
+            },
+        );
+
+        ui.panel(
+            "quest_log",
+            Rect::new(right_x, quest_y, right_w, quest_h),
+            Some("QUEST LOG"),
+            |ui| {
+                let quests = [
+                    "01. Clear the Obsidian Spire",
+                    "02. Forge Astral Star Relic",
+                    "03. Defeat Cyber Leviathan",
+                    "04. Collect 12 Sun Shards",
+                    "05. Explore Sunken Vault",
+                    "06. Restore Beacon Tower",
+                    "07. Calibrate Warp Engine",
+                    "08. Unlock Ancient Archive",
+                    "09. Speak with Archmage",
+                    "10. Survive Endless Arena",
+                ];
+                let sh = (ui.available_rect().height - 4.0).max(60.0);
+                ui.scroll_area("quests", sh, |ui| {
+                    for (i, &q) in quests.iter().enumerate() {
+                        if ui.selectable(q, st.selected_quest == i).clicked {
+                            st.selected_quest = i;
+                        }
+                    }
+                });
+            },
+        );
+
+        // Closable, draggable, collapsible, bottom-right resizable floating window
+        let mut mixer_open = st.show_mixer_win;
+        ui.window_closable(
+            "Quick Mixer (Resizable)",
+            Vec2::new(center_x + 24.0, body_y + 52.0),
+            Vec2::new(270.0, 200.0),
+            &mut mixer_open,
+            |ui| {
+                ui.slider("Master Volume", &mut st.volume, 0.0, 1.0);
+                ui.slider("Spin Speed", &mut st.rot_speed, 0.0, 5.0);
+                ui.toggle("Additive Glow", &mut st.glow_enabled);
+            },
+        );
+        st.show_mixer_win = mixer_open;
+
+        // Animated confirmation modal dialog (blocks all clicks behind it, closes on Esc/backdrop)
+        let mut reset_modal = st.show_reset_modal;
+        let mut close_modal = false;
+        let mut do_reset = false;
+        ui.modal(
+            "reset_confirm",
+            "Confirm Reset",
+            Vec2::new(340.0, 165.0),
+            &mut reset_modal,
+            |ui| {
+                ui.label_wrapped(
+                    "Reset all hero stats, notes, and relic geometry back to default values?",
+                );
+                ui.add_space(10.0);
+                ui.row(|ui| {
+                    if ui.danger_button("Confirm Reset").clicked {
+                        do_reset = true;
+                        close_modal = true;
+                    }
+                    if ui.button("Cancel").clicked {
+                        close_modal = true;
+                    }
+                });
+            },
+        );
+        st.show_reset_modal = reset_modal && !close_modal;
+        if do_reset {
+            let keep_style = st.theme_idx;
+            *st = StudioState::default();
+            st.theme_idx = keep_style;
+            st.applied_style = keep_style;
+            st.toast_text = "Studio Reset Complete".to_string();
+            st.toast_timer = 1.8;
+        }
+
+        // Custom animated toast notification showcasing `ui.animate_eased(...,
+        // Easing::EaseOutBack)`
+        if st.toast_timer > 0.0 {
+            st.toast_timer = (st.toast_timer - ui.dt()).max(0.0);
+        }
+        let toast_t = ui.animate_eased(
+            "save_toast",
+            st.toast_timer > 0.0,
+            0.28,
+            Easing::EaseOutBack,
+        );
+        if toast_t > 0.01 {
+            let alpha = toast_t.clamp(0.0, 1.0);
+            let tw = 260.0f32;
+            let th = 40.0f32;
+            let tx = (w - tw) * 0.5;
+            let ty = h - 24.0 - th * toast_t;
+            let acc = ui.theme().palette.success;
+            let bg = ui.theme().palette.bg_titlebar;
+            let txt = ui.theme().palette.text;
+            let rad = ui.theme().metrics.panel_radius;
+            let toast_msg = st.toast_text.clone();
+            ui.paint_background(|canvas, _| {
+                let r = Rect::new(tx, ty, tw, th);
+                canvas.draw_shadow(
+                    Rect::new(r.x, r.y + 4.0, r.width, r.height),
+                    rad,
+                    14.0,
+                    Color::rgba(0.0, 0.0, 0.0, 0.4 * alpha),
+                );
+                canvas.fill_round_rect(r, rad, Paint::Solid(bg.mul_alpha(alpha)));
+                canvas.stroke_round_rect(r, rad, Paint::Solid(acc.mul_alpha(0.85 * alpha)), 1.4);
+                canvas.save();
+                canvas.set_text_align(canvas::TextAlign::Center);
+                canvas.set_text_baseline(canvas::TextBaseline::Middle);
+                canvas.draw_text(
+                    &toast_msg,
+                    r.center().x,
+                    r.center().y,
+                    13.0,
+                    txt.mul_alpha(alpha),
+                );
+                canvas.restore();
+            });
+        }
+    });
+}
+
+fn surface_target_from_window(h: RawWindowHandle) -> SurfaceTarget {
+    match h {
+        RawWindowHandle::AppKit { metal_layer, .. } => SurfaceTarget::MetalLayer(metal_layer),
+        RawWindowHandle::Xlib { display, window } => SurfaceTarget::Xlib { display, window },
+        RawWindowHandle::Wayland { display, surface } => {
+            SurfaceTarget::Wayland { display, surface }
+        }
+        RawWindowHandle::Win32 { hinstance, hwnd } => SurfaceTarget::Win32 { hinstance, hwnd },
+        RawWindowHandle::WebCanvas(id) => SurfaceTarget::WebCanvas(id),
+    }
+}
+
+fn run_snapshot(out_path: &str, style_idx: usize) {
+    let instance = Instance::new(Backends::PRIMARY);
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            power_preference: PowerPreference::HighPerformance,
+        })
+        .unwrap();
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+
+    let w = 1280u32;
+    let h = 800u32;
+    let mut renderer = CanvasRenderer::new(&device, TextureFormat::Rgba8Unorm).unwrap();
+    let _ = renderer.load_default_fonts();
+    let mut ui_ctx = Context::new();
+    let mut st = StudioState {
+        theme_idx: style_idx,
+        ..StudioState::default()
+    };
+
+    // Warm 2 frames so animations settle cleanly
+    build_studio_ui(
+        &mut ui_ctx,
+        &renderer,
+        (w as f32, h as f32),
+        0.5,
+        1.8,
+        120.0,
+        &mut st,
+    );
+    build_studio_ui(
+        &mut ui_ctx,
+        &renderer,
+        (w as f32, h as f32),
+        0.5,
+        2.1,
+        120.0,
+        &mut st,
+    );
+    renderer
+        .prepare(&device, &queue, ui_ctx.canvas(), 1.0)
+        .unwrap();
+
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("imui_snap"),
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let view = tex.create_view(&TextureViewDescriptor::default()).unwrap();
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("imui_snap_rb"),
+            size: (w * h * 4) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(gpu::Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut rpass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: Some("imui_snap_pass"),
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        renderer.render(&mut rpass);
+    }
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+        },
+        Extent3d::d2(w, h),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let rgba = rb.read_blocking(&device, 0, (w * h * 4) as u64).unwrap();
+    let mut ppm = format!("P6\n{} {}\n255\n", w, h).into_bytes();
+    ppm.reserve((w * h * 3) as usize);
+    let mut i = 0usize;
+    while i + 3 < rgba.len() {
+        ppm.push(rgba[i]);
+        ppm.push(rgba[i + 1]);
+        ppm.push(rgba[i + 2]);
+        i += 4;
+    }
+    std::fs::write(out_path, &ppm).unwrap();
+    println!(
+        "Saved {}x{} imui studio snapshot to {} ({} draw batches)",
+        w,
+        h,
+        out_path,
+        ui_ctx.canvas().draw_batch_count()
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "--snapshot" {
+        let style_idx = if args.len() >= 4 {
+            match args[3].as_str() {
+                "dark" => 0,
+                "light" => 1,
+                "luxury" => 3,
+                _ => 2,
+            }
+        } else {
+            2
+        };
+        run_snapshot(&args[2], style_idx);
+        return;
+    }
+
+    let mut win = Window::new(
+        WindowAttributes::default()
+            .with_title("Fero IMUI — Interactive Studio")
+            .with_inner_size(1280, 800)
+            .with_resizable(true),
+    )
+    .unwrap();
+
+    let instance = Instance::new(Backends::PRIMARY);
+    let mut surface = instance
+        .create_surface(surface_target_from_window(win.raw_handle()))
+        .unwrap();
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            power_preference: PowerPreference::HighPerformance,
+        })
+        .unwrap();
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .unwrap();
+
+    let caps = surface.get_capabilities(&adapter);
+    let format = caps
+        .formats
+        .first()
+        .copied()
+        .unwrap_or(TextureFormat::Bgra8UnormSrgb);
+
+    let (mut width, mut height) = win.inner_size();
+    width = width.max(1);
+    height = height.max(1);
+    surface
+        .configure(
+            &device,
+            &SurfaceConfiguration {
+                usage: TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width,
+                height,
+                present_mode: PresentMode::Fifo,
+                alpha_mode: CompositeAlphaMode::Opaque,
+            },
+        )
+        .unwrap();
+
+    let mut renderer = CanvasRenderer::new(&device, format).unwrap();
+    let _ = renderer.load_default_fonts();
+    let mut ui_ctx = Context::new();
+    let mut st = StudioState::default();
+
+    let start = Instant::now();
+    let mut last = start;
+    let mut fps = 60.0f32;
+    let mut running = true;
+
+    while running {
+        let events = win.poll_events_live(|sz| {
+            if sz.physical_width > 0 && sz.physical_height > 0 {
+                width = sz.physical_width;
+                height = sz.physical_height;
+                let _ = surface.configure(
+                    &device,
+                    &SurfaceConfiguration {
+                        usage: TextureUsages::RENDER_ATTACHMENT,
+                        format,
+                        width,
+                        height,
+                        present_mode: PresentMode::Fifo,
+                        alpha_mode: CompositeAlphaMode::Opaque,
+                    },
+                );
+                let now = Instant::now();
+                let dt = now.duration_since(last).as_secs_f32().clamp(0.001, 0.1);
+                last = now;
+                let t = now.duration_since(start).as_secs_f32();
+                let sf = (sz.scale_factor as f32).max(1.0);
+                build_studio_ui(
+                    &mut ui_ctx,
+                    &renderer,
+                    (
+                        sz.logical_width.max(1) as f32,
+                        sz.logical_height.max(1) as f32,
+                    ),
+                    dt,
+                    t,
+                    fps,
+                    &mut st,
+                );
+                if renderer
+                    .prepare(&device, &queue, ui_ctx.canvas(), sf)
+                    .is_ok()
+                {
+                    if let Ok(frame) = surface.get_current_texture() {
+                        let view = frame.create_view();
+                        let mut enc =
+                            device.create_command_encoder(&CommandEncoderDescriptor::default());
+                        {
+                            let atts = [RenderPassColorAttachment {
+                                view: &view,
+                                resolve_target: None,
+                                load_op: LoadOp::Clear(gpu::Color::BLACK),
+                                store_op: StoreOp::Store,
+                            }];
+                            let mut rpass = enc.begin_render_pass(&RenderPassDescriptor {
+                                label: Some("imui_studio_live_resize"),
+                                color_attachments: &atts,
+                                depth_stencil_attachment: None,
+                            });
+                            renderer.render(&mut rpass);
+                        }
+                        let _ = queue.submit(vec![enc.finish()]);
+                        let _ = frame.present();
+                    }
+                }
+            }
+        });
+        for ev in events.iter() {
+            ui_ctx.handle_window_event(&win, ev);
+            match *ev {
+                Event::CloseRequested => running = false,
+                Event::KeyboardInput {
+                    key: KeyCode::Escape,
+                    state: ElementState::Pressed,
+                    ..
+                } if !ui_ctx.wants_keyboard() => running = false,
+                Event::Resized {
+                    width: nw,
+                    height: nh,
+                } => {
+                    if nw > 0 && nh > 0 && (nw != width || nh != height) {
+                        width = nw;
+                        height = nh;
+                        let _ = surface.configure(
+                            &device,
+                            &SurfaceConfiguration {
+                                usage: TextureUsages::RENDER_ATTACHMENT,
+                                format,
+                                width,
+                                height,
+                                present_mode: PresentMode::Fifo,
+                                alpha_mode: CompositeAlphaMode::Opaque,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !running {
+            break;
+        }
+
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f32().clamp(0.001, 0.1);
+        last = now;
+        fps = fps * 0.92 + (1.0 / dt) * 0.08;
+        let t = now.duration_since(start).as_secs_f32();
+        let sf = (win.scale_factor() as f32).max(1.0);
+        let (lw_u, lh_u) = win.logical_size();
+        let lw = lw_u.max(1) as f32;
+        let lh = lh_u.max(1) as f32;
+
+        build_studio_ui(&mut ui_ctx, &renderer, (lw, lh), dt, t, fps, &mut st);
+        ui_ctx.sync_window(&mut win);
+        renderer
+            .prepare(&device, &queue, ui_ctx.canvas(), sf)
+            .unwrap();
+
+        let frame = match surface.get_current_texture() {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        let view = frame.create_view();
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        {
+            let atts = [RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                load_op: LoadOp::Clear(gpu::Color::BLACK),
+                store_op: StoreOp::Store,
+            }];
+            let mut rpass = enc.begin_render_pass(&RenderPassDescriptor {
+                label: Some("imui_studio_pass"),
+                color_attachments: &atts,
+                depth_stencil_attachment: None,
+            });
+            renderer.render(&mut rpass);
+        }
+        queue.submit(vec![enc.finish()]).unwrap();
+        let _ = frame.present();
+    }
+}

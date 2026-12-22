@@ -1,0 +1,754 @@
+//! Single-line and multi-line UTF-8 text editors with mouse drag selection, keyboard range
+//! selection, clipboard integration, and live IME preedit composition support.
+
+use canvas::{Paint, Rect, TextAlign, TextBaseline};
+
+use crate::{
+    input::{CursorIcon, Key},
+    memory::TextEditMemory,
+    painter::TextInputView,
+    ui::{Response, Ui},
+};
+
+fn delete_selection(chars: &mut Vec<char>, te: &mut TextEditMemory) -> bool {
+    if !te.has_selection() {
+        return false;
+    }
+    let (a, b) = te.selection_range();
+    let end = b.min(chars.len());
+    let start = a.min(end);
+    chars.drain(start..end);
+    te.cursor = start;
+    te.anchor = start;
+    true
+}
+
+fn selected_string(chars: &[char], te: &TextEditMemory) -> String {
+    if te.has_selection() {
+        let (a, b) = te.selection_range();
+        let end = b.min(chars.len());
+        let start = a.min(end);
+        chars[start..end].iter().collect()
+    } else {
+        chars.iter().collect()
+    }
+}
+
+/// Computes `(start_char_idx, end_char_idx)` ranges for each `\n`-delimited line in `chars`.
+fn split_line_ranges(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == '\n' {
+            lines.push((start, i));
+            start = i + 1;
+        }
+    }
+    lines.push((start, chars.len()));
+    lines
+}
+
+/// Finds `(line_index, column_in_line)` for `char_idx`.
+fn char_to_line_col(lines: &[(usize, usize)], char_idx: usize) -> (usize, usize) {
+    for (li, &(s, e)) in lines.iter().enumerate() {
+        if char_idx >= s && char_idx <= e {
+            return (li, char_idx - s);
+        }
+    }
+    let last = lines.len().saturating_sub(1);
+    (last, lines[last].1 - lines[last].0)
+}
+
+impl<'a> Ui<'a> {
+    fn hit_char_in_slice(&self, slice: &[char], rel_x: f32, font_size: f32) -> usize {
+        let mut best = slice.len();
+        let mut best_dist = f32::INFINITY;
+        for i in 0..=slice.len() {
+            let prefix: String = slice[..i].iter().collect();
+            let w = self.measure_text_width(&prefix, font_size);
+            let d = (w - rel_x).abs();
+            if d < best_dist {
+                best_dist = d;
+                best = i;
+            }
+        }
+        best
+    }
+
+    /// Single-line editable UTF-8 text field with focus ring, horizontal scroll, mouse drag &
+    /// `Shift+Arrow` range selection, blinking caret, live IME composition preedit, and clipboard
+    /// shortcuts (`Ctrl/Cmd + A / C / V / X`).
+    pub fn text_input(&mut self, id: &str, placeholder: &str, text: &mut String) -> Response {
+        let tid = self.current_id().child("txt").child(id);
+        let theme = self.theme().clone();
+        let avail = self.available_rect();
+        let rect = self.allocate_rect(avail.width, theme.metrics.row_height);
+        let (mut resp, mut st) = self.interact_rect(tid, rect, CursorIcon::Text);
+        if !st.disabled {
+            self.register_focusable(tid);
+        }
+
+        let chars: Vec<char> = text.chars().collect();
+        let mut te = self.memory.get_or_init_text_edit(tid, chars.len());
+
+        if st.disabled && self.memory.focused == Some(tid) {
+            self.memory.focused = None;
+            te.anchor = te.cursor;
+        }
+
+        let pad_x = 9.0f32;
+        if !st.disabled && resp.active && self.input.left_pressed {
+            self.memory.focused = Some(tid);
+            te.blink_time = 0.0;
+            let rel_x = (self.input.mouse_pos.x - (rect.x + pad_x) + te.scroll_x).max(0.0);
+            let hit = self.hit_char_in_slice(&chars, rel_x, theme.metrics.font_size);
+            te.cursor = hit;
+            if !self.input.modifiers.shift {
+                te.anchor = hit;
+            }
+        } else if !st.disabled && resp.active && self.input.left_down && !self.input.left_pressed {
+            let rel_x = (self.input.mouse_pos.x - (rect.x + pad_x) + te.scroll_x).max(0.0);
+            let hit = self.hit_char_in_slice(&chars, rel_x, theme.metrics.font_size);
+            te.cursor = hit;
+            te.blink_time = 0.0;
+        } else if self.input.left_pressed
+            && !rect.contains(self.input.mouse_pos)
+            && self.memory.focused == Some(tid)
+        {
+            self.memory.focused = None;
+            te.anchor = te.cursor;
+        }
+
+        let focused = !st.disabled && self.memory.focused == Some(tid);
+        resp.focused = focused;
+        st.focused = focused;
+
+        let ime_preedit = if focused {
+            self.input.ime_preedit.clone()
+        } else {
+            None
+        };
+        let composing = ime_preedit.as_ref().is_some_and(|s| !s.is_empty());
+
+        if focused {
+            te.blink_time += self.memory.frame_dt;
+            let mut cur_chars: Vec<char> = text.chars().collect();
+            te.cursor = te.cursor.min(cur_chars.len());
+            te.anchor = te.anchor.min(cur_chars.len());
+            let mut edited = false;
+            let shift = self.input.modifiers.shift;
+            let cmd = self.input.modifiers.command();
+
+            if !composing {
+                if cmd && self.input.key_pressed(Key::A) {
+                    te.anchor = 0;
+                    te.cursor = cur_chars.len();
+                    te.blink_time = 0.0;
+                }
+                if cmd && self.input.key_pressed(Key::C) {
+                    self.input.clipboard_output = Some(selected_string(&cur_chars, &te));
+                }
+                if cmd && self.input.key_pressed(Key::X) {
+                    self.input.clipboard_output = Some(selected_string(&cur_chars, &te));
+                    if te.has_selection() {
+                        edited = delete_selection(&mut cur_chars, &mut te);
+                    } else if !cur_chars.is_empty() {
+                        cur_chars.clear();
+                        te.cursor = 0;
+                        te.anchor = 0;
+                        edited = true;
+                    }
+                }
+                if cmd && self.input.key_pressed(Key::V) && !self.input.clipboard_text.is_empty() {
+                    let _ = delete_selection(&mut cur_chars, &mut te);
+                    for ch in self.input.clipboard_text.chars() {
+                        if !ch.is_control() {
+                            cur_chars.insert(te.cursor, ch);
+                            te.cursor += 1;
+                            edited = true;
+                        }
+                    }
+                    te.anchor = te.cursor;
+                }
+                if self.input.key_pressed(Key::ArrowLeft) {
+                    if !shift && te.has_selection() {
+                        let (a, _) = te.selection_range();
+                        te.cursor = a;
+                        te.anchor = a;
+                    } else if te.cursor > 0 {
+                        te.cursor -= 1;
+                        if !shift {
+                            te.anchor = te.cursor;
+                        }
+                    }
+                    te.blink_time = 0.0;
+                }
+                if self.input.key_pressed(Key::ArrowRight) {
+                    if !shift && te.has_selection() {
+                        let (_, b) = te.selection_range();
+                        te.cursor = b;
+                        te.anchor = b;
+                    } else if te.cursor < cur_chars.len() {
+                        te.cursor += 1;
+                        if !shift {
+                            te.anchor = te.cursor;
+                        }
+                    }
+                    te.blink_time = 0.0;
+                }
+                if self.input.key_pressed(Key::Home) {
+                    te.cursor = 0;
+                    if !shift {
+                        te.anchor = 0;
+                    }
+                    te.blink_time = 0.0;
+                }
+                if self.input.key_pressed(Key::End) {
+                    te.cursor = cur_chars.len();
+                    if !shift {
+                        te.anchor = te.cursor;
+                    }
+                    te.blink_time = 0.0;
+                }
+                if self.input.key_pressed(Key::Backspace) {
+                    if delete_selection(&mut cur_chars, &mut te) {
+                        edited = true;
+                    } else if te.cursor > 0 {
+                        te.cursor -= 1;
+                        te.anchor = te.cursor;
+                        cur_chars.remove(te.cursor);
+                        edited = true;
+                    }
+                }
+                if self.input.key_pressed(Key::Delete) {
+                    if delete_selection(&mut cur_chars, &mut te) {
+                        edited = true;
+                    } else if te.cursor < cur_chars.len() {
+                        cur_chars.remove(te.cursor);
+                        edited = true;
+                    }
+                }
+                if self.input.key_pressed(Key::Enter) {
+                    self.memory.focused = None;
+                    te.anchor = te.cursor;
+                }
+            }
+
+            if !cmd && !self.input.text_input.is_empty() {
+                let _ = delete_selection(&mut cur_chars, &mut te);
+                let incoming = self.input.text_input.clone();
+                for ch in incoming.chars() {
+                    if !ch.is_control() {
+                        cur_chars.insert(te.cursor, ch);
+                        te.cursor += 1;
+                        edited = true;
+                    }
+                }
+                te.anchor = te.cursor;
+            }
+
+            if edited {
+                *text = cur_chars.into_iter().collect();
+                te.blink_time = 0.0;
+                resp.changed = true;
+            }
+        }
+
+        // Compose display text (splicing live IME preedit string at the caret if composing)
+        let cur_chars: Vec<char> = text.chars().collect();
+        let caret_pos = te.cursor.min(cur_chars.len());
+        let prefix_str: String = cur_chars[..caret_pos].iter().collect();
+        let suffix_str: String = cur_chars[caret_pos..].iter().collect();
+        let preedit_str = ime_preedit.as_deref().unwrap_or("");
+        let composed_display = if !preedit_str.is_empty() {
+            format!("{}{}{}", prefix_str, preedit_str, suffix_str)
+        } else {
+            text.clone()
+        };
+
+        let is_placeholder = composed_display.is_empty() && !focused;
+        let shown = if is_placeholder {
+            placeholder
+        } else {
+            composed_display.as_str()
+        };
+
+        let fsz = theme.metrics.font_size;
+        let total_w = self.measure_text_width(&composed_display, fsz);
+        let prefix_w = self.measure_text_width(&prefix_str, fsz);
+        let preedit_w = if preedit_str.is_empty() {
+            0.0
+        } else {
+            self.measure_text_width(preedit_str, fsz)
+        };
+        let caret_raw_x = prefix_w + preedit_w;
+
+        let inner_w = (rect.width - pad_x * 2.0).max(8.0);
+        if total_w <= inner_w {
+            te.scroll_x = 0.0;
+        } else {
+            if caret_raw_x - te.scroll_x > inner_w {
+                te.scroll_x = caret_raw_x - inner_w;
+            }
+            if caret_raw_x - te.scroll_x < 0.0 {
+                te.scroll_x = caret_raw_x;
+            }
+            te.scroll_x = te.scroll_x.clamp(0.0, (total_w - inner_w).max(0.0));
+        }
+        self.memory.set_text_edit(tid, te.clone());
+
+        let (sel_x0, sel_x1) = if focused && !composing && te.has_selection() {
+            let (a, b) = te.selection_range();
+            let s0: String = cur_chars[..a.min(cur_chars.len())].iter().collect();
+            let s1: String = cur_chars[..b.min(cur_chars.len())].iter().collect();
+            (
+                self.measure_text_width(&s0, fsz),
+                self.measure_text_width(&s1, fsz),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        let show_caret = focused && ((te.blink_time * 2.0) as u32 % 2) == 0;
+        let caret_opt = if show_caret { Some(caret_raw_x) } else { None };
+        self.painter.paint_text_input(
+            self.canvas,
+            rect,
+            TextInputView {
+                text: shown,
+                is_placeholder,
+                scroll_x: te.scroll_x,
+                caret_x: caret_opt,
+                selection_x: (sel_x0, sel_x1),
+            },
+            st,
+            &theme,
+        );
+
+        // Draw crisp IME preedit underline and report caret screen rect for OS candidate window
+        if focused {
+            let text_origin_x = rect.x + pad_x - te.scroll_x;
+            if preedit_w > 0.5 {
+                let uy = rect.center().y + fsz * 0.56;
+                self.canvas.save();
+                self.canvas.clip_rect(rect.inset(2.0));
+                self.canvas.draw_line(
+                    text_origin_x + prefix_w,
+                    uy,
+                    text_origin_x + prefix_w + preedit_w,
+                    uy,
+                    theme.palette.accent,
+                    1.6,
+                );
+                self.canvas.restore();
+            }
+            self.memory.ime_cursor_rect = Some(Rect::new(
+                (text_origin_x + caret_raw_x).clamp(rect.x, rect.right()),
+                rect.y,
+                2.0,
+                rect.height,
+            ));
+        }
+        self.maybe_paint_focus_ring(rect, theme.metrics.corner_radius, focused);
+        resp
+    }
+
+    /// Multi-line editable UTF-8 text area supporting `\n` newlines, vertical scrolling, mouse
+    /// click & drag selection across lines, `Shift+Arrow` selection, clipboard shortcuts
+    /// (`Ctrl/Cmd + A / C / V / X`), and live IME preedit composition.
+    pub fn text_area(
+        &mut self,
+        id: &str,
+        placeholder: &str,
+        text: &mut String,
+        height: f32,
+    ) -> Response {
+        let tid = self.current_id().child("mtxt").child(id);
+        let theme = self.theme().clone();
+        let avail = self.available_rect();
+        let rect = self.allocate_rect(avail.width, height.max(54.0));
+        let (mut resp, mut st) = self.interact_rect(tid, rect, CursorIcon::Text);
+        if !st.disabled {
+            self.register_focusable(tid);
+        }
+
+        let fsz = theme.metrics.font_size;
+        let line_h = (fsz * 1.42).max(18.0);
+        let pad_x = 9.0f32;
+        let pad_y = 7.0f32;
+        let view_h = (rect.height - pad_y * 2.0).max(line_h);
+
+        let chars: Vec<char> = text.chars().collect();
+        let mut te = self.memory.get_or_init_text_edit(tid, chars.len());
+        let lines = split_line_ranges(&chars);
+        let content_h = (lines.len() as f32) * line_h;
+        let max_scroll = (content_h - view_h).max(0.0);
+
+        // Mouse wheel scrolling inside multiline box
+        let mpos = self.input.mouse_pos;
+        if !st.disabled
+            && !self.is_blocked_at(mpos)
+            && rect.contains(mpos)
+            && self.input.scroll_delta.y.abs() > 0.01
+        {
+            te.scroll_y = (te.scroll_y - self.input.scroll_delta.y).clamp(0.0, max_scroll);
+        }
+
+        if st.disabled && self.memory.focused == Some(tid) {
+            self.memory.focused = None;
+            te.anchor = te.cursor;
+        }
+
+        // Helper to hit-test mouse position to a char index in `chars`
+        let hit_pos = |this: &Ui<'a>, pt_x: f32, pt_y: f32, sy: f32| -> usize {
+            let rel_y = (pt_y - (rect.y + pad_y) + sy).max(0.0);
+            let li = ((rel_y / line_h) as usize).min(lines.len().saturating_sub(1));
+            let (ls, le) = lines[li];
+            let rel_x = (pt_x - (rect.x + pad_x)).max(0.0);
+            let col = this.hit_char_in_slice(&chars[ls..le], rel_x, fsz);
+            ls + col
+        };
+
+        if !st.disabled && resp.active && self.input.left_pressed {
+            self.memory.focused = Some(tid);
+            te.blink_time = 0.0;
+            let hit = hit_pos(&*self, mpos.x, mpos.y, te.scroll_y);
+            te.cursor = hit;
+            if !self.input.modifiers.shift {
+                te.anchor = hit;
+            }
+        } else if !st.disabled && resp.active && self.input.left_down && !self.input.left_pressed {
+            let hit = hit_pos(&*self, mpos.x, mpos.y, te.scroll_y);
+            te.cursor = hit;
+            te.blink_time = 0.0;
+        } else if self.input.left_pressed
+            && !rect.contains(mpos)
+            && self.memory.focused == Some(tid)
+        {
+            self.memory.focused = None;
+            te.anchor = te.cursor;
+        }
+
+        let focused = !st.disabled && self.memory.focused == Some(tid);
+        resp.focused = focused;
+        st.focused = focused;
+
+        let ime_preedit = if focused {
+            self.input.ime_preedit.clone()
+        } else {
+            None
+        };
+        let composing = ime_preedit.as_ref().is_some_and(|s| !s.is_empty());
+
+        if focused {
+            te.blink_time += self.memory.frame_dt;
+            let mut cur_chars: Vec<char> = text.chars().collect();
+            te.cursor = te.cursor.min(cur_chars.len());
+            te.anchor = te.anchor.min(cur_chars.len());
+            let mut edited = false;
+            let shift = self.input.modifiers.shift;
+            let cmd = self.input.modifiers.command();
+
+            if !composing {
+                if cmd && self.input.key_pressed(Key::A) {
+                    te.anchor = 0;
+                    te.cursor = cur_chars.len();
+                    te.blink_time = 0.0;
+                }
+                if cmd && self.input.key_pressed(Key::C) {
+                    self.input.clipboard_output = Some(selected_string(&cur_chars, &te));
+                }
+                if cmd && self.input.key_pressed(Key::X) {
+                    self.input.clipboard_output = Some(selected_string(&cur_chars, &te));
+                    if te.has_selection() {
+                        edited = delete_selection(&mut cur_chars, &mut te);
+                    } else if !cur_chars.is_empty() {
+                        cur_chars.clear();
+                        te.cursor = 0;
+                        te.anchor = 0;
+                        edited = true;
+                    }
+                }
+                if cmd && self.input.key_pressed(Key::V) && !self.input.clipboard_text.is_empty() {
+                    let _ = delete_selection(&mut cur_chars, &mut te);
+                    for ch in self.input.clipboard_text.chars() {
+                        if ch == '\n' || !ch.is_control() {
+                            cur_chars.insert(te.cursor, ch);
+                            te.cursor += 1;
+                            edited = true;
+                        }
+                    }
+                    te.anchor = te.cursor;
+                }
+                if self.input.key_pressed(Key::ArrowLeft) {
+                    if !shift && te.has_selection() {
+                        let (a, _) = te.selection_range();
+                        te.cursor = a;
+                        te.anchor = a;
+                    } else if te.cursor > 0 {
+                        te.cursor -= 1;
+                        if !shift {
+                            te.anchor = te.cursor;
+                        }
+                    }
+                    te.blink_time = 0.0;
+                }
+                if self.input.key_pressed(Key::ArrowRight) {
+                    if !shift && te.has_selection() {
+                        let (_, b) = te.selection_range();
+                        te.cursor = b;
+                        te.anchor = b;
+                    } else if te.cursor < cur_chars.len() {
+                        te.cursor += 1;
+                        if !shift {
+                            te.anchor = te.cursor;
+                        }
+                    }
+                    te.blink_time = 0.0;
+                }
+                if self.input.key_pressed(Key::ArrowUp) {
+                    let cur_lines = split_line_ranges(&cur_chars);
+                    let (li, col) = char_to_line_col(&cur_lines, te.cursor);
+                    if li > 0 {
+                        let (ps, pe) = cur_lines[li - 1];
+                        te.cursor = ps + col.min(pe - ps);
+                    } else {
+                        te.cursor = 0;
+                    }
+                    if !shift {
+                        te.anchor = te.cursor;
+                    }
+                    te.blink_time = 0.0;
+                }
+                if self.input.key_pressed(Key::ArrowDown) {
+                    let cur_lines = split_line_ranges(&cur_chars);
+                    let (li, col) = char_to_line_col(&cur_lines, te.cursor);
+                    if li + 1 < cur_lines.len() {
+                        let (ns, ne) = cur_lines[li + 1];
+                        te.cursor = ns + col.min(ne - ns);
+                    } else {
+                        te.cursor = cur_chars.len();
+                    }
+                    if !shift {
+                        te.anchor = te.cursor;
+                    }
+                    te.blink_time = 0.0;
+                }
+                if self.input.key_pressed(Key::Home) {
+                    let cur_lines = split_line_ranges(&cur_chars);
+                    let (li, _) = char_to_line_col(&cur_lines, te.cursor);
+                    te.cursor = cur_lines[li].0;
+                    if !shift {
+                        te.anchor = te.cursor;
+                    }
+                    te.blink_time = 0.0;
+                }
+                if self.input.key_pressed(Key::End) {
+                    let cur_lines = split_line_ranges(&cur_chars);
+                    let (li, _) = char_to_line_col(&cur_lines, te.cursor);
+                    te.cursor = cur_lines[li].1;
+                    if !shift {
+                        te.anchor = te.cursor;
+                    }
+                    te.blink_time = 0.0;
+                }
+                if self.input.key_pressed(Key::Backspace) {
+                    if delete_selection(&mut cur_chars, &mut te) {
+                        edited = true;
+                    } else if te.cursor > 0 {
+                        te.cursor -= 1;
+                        te.anchor = te.cursor;
+                        cur_chars.remove(te.cursor);
+                        edited = true;
+                    }
+                }
+                if self.input.key_pressed(Key::Delete) {
+                    if delete_selection(&mut cur_chars, &mut te) {
+                        edited = true;
+                    } else if te.cursor < cur_chars.len() {
+                        cur_chars.remove(te.cursor);
+                        edited = true;
+                    }
+                }
+                if self.input.key_pressed(Key::Enter) {
+                    let _ = delete_selection(&mut cur_chars, &mut te);
+                    cur_chars.insert(te.cursor, '\n');
+                    te.cursor += 1;
+                    te.anchor = te.cursor;
+                    edited = true;
+                }
+            }
+
+            if !cmd && !self.input.text_input.is_empty() {
+                let _ = delete_selection(&mut cur_chars, &mut te);
+                let incoming = self.input.text_input.clone();
+                for ch in incoming.chars() {
+                    if ch == '\n' || !ch.is_control() {
+                        cur_chars.insert(te.cursor, ch);
+                        te.cursor += 1;
+                        edited = true;
+                    }
+                }
+                te.anchor = te.cursor;
+            }
+
+            if edited {
+                *text = cur_chars.into_iter().collect();
+                te.blink_time = 0.0;
+                resp.changed = true;
+            }
+        }
+
+        // Recompute line ranges after editing and keep caret scrolled into view
+        let final_chars: Vec<char> = text.chars().collect();
+        let final_lines = split_line_ranges(&final_chars);
+        let (caret_line, caret_col) =
+            char_to_line_col(&final_lines, te.cursor.min(final_chars.len()));
+        let new_max_scroll = ((final_lines.len() as f32) * line_h - view_h).max(0.0);
+        if focused {
+            let caret_top = (caret_line as f32) * line_h;
+            let caret_bot = caret_top + line_h;
+            if caret_top < te.scroll_y {
+                te.scroll_y = caret_top;
+            } else if caret_bot > te.scroll_y + view_h {
+                te.scroll_y = caret_bot - view_h;
+            }
+        }
+        te.scroll_y = te.scroll_y.clamp(0.0, new_max_scroll);
+        self.memory.set_text_edit(tid, te.clone());
+
+        // Paint multiline box
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let alpha = if st.disabled { 0.45 } else { 1.0 };
+        self.canvas.fill_round_rect(
+            rect,
+            m.corner_radius,
+            Paint::Solid(p.bg_input.mul_alpha(alpha)),
+        );
+        let bcol = if focused {
+            p.border_focus
+        } else if st.hovered {
+            p.border_focus.with_alpha(0.45)
+        } else {
+            p.border
+        }
+        .mul_alpha(alpha);
+        let bw = if focused {
+            (m.border_width + 0.6).max(1.5)
+        } else {
+            m.border_width
+        };
+        self.canvas
+            .stroke_round_rect(rect, m.corner_radius, Paint::Solid(bcol), bw);
+
+        let preedit_str = ime_preedit.as_deref().unwrap_or("");
+        let (sel_a, sel_b) = te.selection_range();
+        let has_sel = focused && !composing && te.has_selection();
+
+        self.canvas.save();
+        self.canvas.clip_rect(rect.inset(2.0));
+        self.canvas.set_font_id(m.font_id);
+        self.canvas.set_text_align(TextAlign::Left);
+        self.canvas.set_text_baseline(TextBaseline::Middle);
+
+        if final_chars.is_empty() && preedit_str.is_empty() && !focused {
+            self.canvas.draw_text(
+                placeholder,
+                rect.x + pad_x,
+                rect.y + pad_y + line_h * 0.5,
+                fsz,
+                p.text_muted.mul_alpha(alpha),
+            );
+        } else {
+            for (li, &(ls, le)) in final_lines.iter().enumerate() {
+                let ly = rect.y + pad_y + (li as f32) * line_h - te.scroll_y;
+                if ly + line_h < rect.y || ly > rect.bottom() {
+                    continue;
+                }
+                let cy = ly + line_h * 0.5;
+
+                // Selection highlight on this line
+                if has_sel && sel_b > ls && sel_a <= le {
+                    let s0 = sel_a.max(ls);
+                    let s1 = sel_b.min(le);
+                    let pre: String = final_chars[ls..s0].iter().collect();
+                    let span: String = final_chars[ls..s1].iter().collect();
+                    let x0 = rect.x + pad_x + self.measure_text_width(&pre, fsz);
+                    let mut x1 = rect.x + pad_x + self.measure_text_width(&span, fsz);
+                    if sel_b > le {
+                        x1 += 6.0;
+                    }
+                    if x1 > x0 + 0.5 {
+                        self.canvas.fill_round_rect(
+                            Rect::new(x0, ly + 1.0, x1 - x0, line_h - 2.0),
+                            2.0,
+                            Paint::Solid(p.accent.with_alpha(0.32)),
+                        );
+                    }
+                }
+
+                // Line text (splicing IME preedit if on caret line)
+                if focused && li == caret_line && !preedit_str.is_empty() {
+                    let split_at = (ls + caret_col).min(le);
+                    let before: String = final_chars[ls..split_at].iter().collect();
+                    let after: String = final_chars[split_at..le].iter().collect();
+                    let line_txt = format!("{}{}{}", before, preedit_str, after);
+                    self.canvas.draw_text(
+                        &line_txt,
+                        rect.x + pad_x,
+                        cy,
+                        fsz,
+                        p.text.mul_alpha(alpha),
+                    );
+                    let bx = rect.x + pad_x + self.measure_text_width(&before, fsz);
+                    let pw = self.measure_text_width(preedit_str, fsz);
+                    self.canvas.draw_line(
+                        bx,
+                        cy + fsz * 0.56,
+                        bx + pw,
+                        cy + fsz * 0.56,
+                        p.accent,
+                        1.6,
+                    );
+                } else {
+                    let line_txt: String = final_chars[ls..le].iter().collect();
+                    self.canvas.draw_text(
+                        &line_txt,
+                        rect.x + pad_x,
+                        cy,
+                        fsz,
+                        p.text.mul_alpha(alpha),
+                    );
+                }
+            }
+
+            if focused {
+                let (ls, le) = final_lines[caret_line];
+                let split_at = (ls + caret_col).min(le);
+                let before: String = final_chars[ls..split_at].iter().collect();
+                let pre_w = self.measure_text_width(&before, fsz)
+                    + if preedit_str.is_empty() {
+                        0.0
+                    } else {
+                        self.measure_text_width(preedit_str, fsz)
+                    };
+                let cx = rect.x + pad_x + pre_w;
+                let ly = rect.y + pad_y + (caret_line as f32) * line_h - te.scroll_y;
+                if ((te.blink_time * 2.0) as u32 % 2) == 0 {
+                    self.canvas
+                        .draw_line(cx, ly + 2.0, cx, ly + line_h - 2.0, p.accent, 1.6);
+                }
+                self.memory.ime_cursor_rect = Some(Rect::new(
+                    cx.clamp(rect.x, rect.right()),
+                    ly.clamp(rect.y, rect.bottom() - line_h),
+                    2.0,
+                    line_h,
+                ));
+            }
+        }
+        self.canvas.restore();
+        self.maybe_paint_focus_ring(rect, theme.metrics.corner_radius, focused);
+        resp
+    }
+}

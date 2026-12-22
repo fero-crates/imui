@@ -1,0 +1,75 @@
+//! Modern, deeply customizable immediate-mode UI library for Fero games and tools — built on
+//! [`canvas`] with cross-frame memory, smooth animations, flexible layouts, and a pluggable
+//! [`StylePainter`] trait.
+//!
+//! # Three-Tier Customization
+//! 1. **Declarative [`Theme`] Tokens**: Customize [`Palette`] and [`Metrics`], switch built-in
+//!    minimalist presets ([`Theme::dark`], [`Theme::light`]), or override themes locally with
+//!    [`Ui::with_theme`] / [`Ui::with_accent`].
+//! 2. **Pluggable [`StylePainter`] Trait**: Override any subset of widget paint methods (e.g.
+//!    refined frosted-glass craft, gilded Art Deco luxury skins, or 9-slice RPG textures) via
+//!    [`Context::set_painter`] while reusing all layout, focus, scroll, and input logic.
+//! 3. **Custom Escape Hatch**: Use [`Ui::custom`] to embed arbitrary `canvas` vector art, charts
+//!    (`canvas::chart::*`), or minimaps directly inside any layout.
+//!
+//! # Quick Start
+//! ```fero
+//! use imui::prelude::*;
+//!
+//! let mut ui_ctx = Context::new();
+//! let mut volume = 0.75f32;
+//! let mut vsync = true;
+//! let mut name = "Hero".to_string();
+//!
+//! let canvas = ui_ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+//!     ui.panel(
+//!         "settings",
+//!         Rect::new(24.0, 24.0, 300.0, 260.0),
+//!         Some("SETTINGS"),
+//!         |ui| {
+//!             ui.slider("Master Volume", &mut volume, 0.0, 1.0);
+//!             ui.toggle("VSync", &mut vsync);
+//!             ui.text_input("player_name", "Enter name...", &mut name);
+//!             if ui.primary_button("Apply").clicked {
+//!                 // apply settings
+//!             }
+//!         },
+//!     );
+//! });
+//! assert!(canvas.draw_batch_count() > 0);
+//! ```
+//!
+//! # Feature Flags
+//! - `window` (default): Enables `InputState::handle_window_event` for `window::Event`.
+//! - `gpu` (default): Enables `canvas/gpu` + `canvas/text` + exact `font` measurement.
+//! - `software`: Enables pure-CPU `canvas/software` + `font` rendering with zero GPU dependency.
+//! - `font`: Enables `Context::run_with_fonts` for exact TrueType text measurement.
+
+#![deny(missing_docs)]
+
+mod data_widgets;
+mod id;
+mod input;
+mod layout;
+mod memory;
+mod painter;
+mod text_edit;
+mod theme;
+mod ui;
+
+pub use canvas::{Color, ImageId, Rect};
+pub use data_widgets::TableColumn;
+pub use id::WidgetId;
+pub use input::{CursorIcon, InputState, Key, Modifiers, MouseButton};
+pub use painter::{DefaultPainter, StylePainter, TextInputView};
+pub use theme::{ButtonKind, Easing, Metrics, Padding, Palette, Theme, WidgetState};
+pub use ui::{Context, Response, Ui};
+
+/// Curated imports for immediate-mode UI construction, theming, and input handling.
+pub mod prelude {
+    pub use crate::{
+        ButtonKind, Color, Context, CursorIcon, DefaultPainter, Easing, ImageId, InputState, Key,
+        Metrics, Modifiers, MouseButton, Padding, Palette, Rect, Response, StylePainter,
+        TableColumn, TextInputView, Theme, Ui, WidgetId, WidgetState,
+    };
+}

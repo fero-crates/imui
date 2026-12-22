@@ -1,0 +1,376 @@
+//! Backend-agnostic input state for [`crate::Context`], with an optional 1-line bridge
+//! for `window::Event` when the `window` feature is enabled.
+
+use math::Vec2;
+
+/// Mouse button identifier used by [`InputState`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    /// Primary (left) mouse button.
+    Left,
+    /// Secondary (right) mouse button.
+    Right,
+    /// Middle (wheel) mouse button.
+    Middle,
+}
+
+/// Keyboard modifier flags held during the current frame.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Modifiers {
+    /// Shift key held.
+    pub shift: bool,
+    /// Control key held.
+    pub ctrl: bool,
+    /// Alt / Option key held.
+    pub alt: bool,
+    /// Super / Command / Windows key held.
+    pub meta: bool,
+}
+
+impl Modifiers {
+    /// Returns `true` if either `ctrl` or `meta` (Cmd on macOS) is held for shortcuts.
+    #[inline]
+    pub fn command(&self) -> bool {
+        self.ctrl || self.meta
+    }
+}
+
+/// Platform-independent navigation & editing keys recognized by `imui` widgets.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// Backspace key.
+    Backspace,
+    /// Forward delete key.
+    Delete,
+    /// Enter / Return key.
+    Enter,
+    /// Escape key.
+    Escape,
+    /// Tab key.
+    Tab,
+    /// Spacebar key.
+    Space,
+    /// Left arrow key.
+    ArrowLeft,
+    /// Right arrow key.
+    ArrowRight,
+    /// Up arrow key.
+    ArrowUp,
+    /// Down arrow key.
+    ArrowDown,
+    /// Home key (jump to start).
+    Home,
+    /// End key (jump to end).
+    End,
+    /// `A` key (used with `command()` for Select All).
+    A,
+    /// `C` key (used with `command()` for Copy).
+    C,
+    /// `V` key (used with `command()` for Paste).
+    V,
+    /// `X` key (used with `command()` for Cut).
+    X,
+}
+
+/// Recommended OS mouse cursor icon reported by [`crate::Context::cursor_icon`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CursorIcon {
+    /// Default arrow pointer.
+    #[default]
+    Default,
+    /// Interactive clickable hand pointer.
+    Pointer,
+    /// Text I-beam cursor.
+    Text,
+    /// Horizontal drag/scrub resize cursor (`↔`).
+    ResizeH,
+    /// Vertical splitter resize cursor (`↕`).
+    ResizeV,
+    /// Diagonal bottom-right window resize cursor (`↘`).
+    ResizeNwSe,
+    /// Open hand cursor when hovering a draggable titlebar or scrollbar.
+    Grab,
+    /// Closed hand cursor while actively dragging.
+    Grabbing,
+}
+
+#[cfg(feature = "window")]
+impl CursorIcon {
+    /// Converts this `imui` [`CursorIcon`] into the matching `window::CursorIcon` for
+    /// `window::Window::set_cursor_icon`.
+    #[inline]
+    pub fn to_window_cursor(&self) -> window::CursorIcon {
+        match self {
+            CursorIcon::Default => window::CursorIcon::Default,
+            CursorIcon::Pointer => window::CursorIcon::Pointer,
+            CursorIcon::Text => window::CursorIcon::Text,
+            CursorIcon::ResizeH => window::CursorIcon::ResizeH,
+            CursorIcon::ResizeV => window::CursorIcon::ResizeV,
+            CursorIcon::ResizeNwSe => window::CursorIcon::ResizeNwSe,
+            CursorIcon::Grab => window::CursorIcon::Grab,
+            CursorIcon::Grabbing => window::CursorIcon::Grabbing,
+        }
+    }
+}
+
+/// Per-frame pointer, scroll, keyboard, text, and clipboard input snapshot consumed by
+/// [`crate::Context`].
+///
+/// Feed events either manually (`set_mouse_pos`, `mouse_down`, `push_text`, ...) or directly
+/// from `window::Event` via `handle_window_event` when the `window` feature is enabled.
+#[derive(Clone, Debug)]
+pub struct InputState {
+    /// Current pointer position in logical pixels.
+    pub mouse_pos: Vec2,
+    /// Pointer movement delta since the previous frame.
+    pub mouse_delta: Vec2,
+    /// Mouse wheel / trackpad scroll delta accumulated this frame (in logical pixels).
+    pub scroll_delta: Vec2,
+    /// Whether the left mouse button is currently held down.
+    pub left_down: bool,
+    /// Whether the left mouse button was pressed during this frame.
+    pub left_pressed: bool,
+    /// Whether the left mouse button was released during this frame.
+    pub left_released: bool,
+    /// Whether the right mouse button is currently held down.
+    pub right_down: bool,
+    /// Whether the right mouse button was pressed during this frame.
+    pub right_pressed: bool,
+    /// Whether the right mouse button was released during this frame.
+    pub right_released: bool,
+    /// Whether the middle mouse button is currently held down.
+    pub middle_down: bool,
+    /// Active keyboard modifiers.
+    pub modifiers: Modifiers,
+    /// Keys pressed during this frame.
+    pub keys_pressed: Vec<Key>,
+    /// UTF-8 text typed or committed via IME during this frame.
+    pub text_input: String,
+    /// Active uncommitted IME composition (preedit) text, if an OS input method is composing.
+    pub ime_preedit: Option<String>,
+    /// Optional clipboard text supplied by the host for Paste (`Ctrl/Cmd+V`).
+    pub clipboard_text: String,
+    /// Text copied or cut by a widget during this frame (host should write to OS clipboard).
+    pub clipboard_output: Option<String>,
+    has_mouse_pos: bool,
+}
+
+impl Default for InputState {
+    fn default() -> InputState {
+        InputState::new()
+    }
+}
+
+impl InputState {
+    /// Creates an empty [`InputState`].
+    pub fn new() -> InputState {
+        InputState {
+            mouse_pos: Vec2::new(-10000.0, -10000.0),
+            mouse_delta: Vec2::ZERO,
+            scroll_delta: Vec2::ZERO,
+            left_down: false,
+            left_pressed: false,
+            left_released: false,
+            right_down: false,
+            right_pressed: false,
+            right_released: false,
+            middle_down: false,
+            modifiers: Modifiers::default(),
+            keys_pressed: Vec::new(),
+            text_input: String::new(),
+            ime_preedit: None,
+            clipboard_text: String::new(),
+            clipboard_output: None,
+            has_mouse_pos: false,
+        }
+    }
+
+    /// Updates the pointer position in logical pixels.
+    pub fn set_mouse_pos(&mut self, x: f32, y: f32) {
+        let pos = Vec2::new(x, y);
+        if self.has_mouse_pos {
+            self.mouse_delta = Vec2::new(
+                self.mouse_delta.x + (pos.x - self.mouse_pos.x),
+                self.mouse_delta.y + (pos.y - self.mouse_pos.y),
+            );
+        } else {
+            self.has_mouse_pos = true;
+        }
+        self.mouse_pos = pos;
+    }
+
+    /// Records a mouse button press.
+    pub fn mouse_down(&mut self, button: MouseButton) {
+        match button {
+            MouseButton::Left => {
+                if !self.left_down {
+                    self.left_pressed = true;
+                }
+                self.left_down = true;
+            }
+            MouseButton::Right => {
+                if !self.right_down {
+                    self.right_pressed = true;
+                }
+                self.right_down = true;
+            }
+            MouseButton::Middle => {
+                self.middle_down = true;
+            }
+        }
+    }
+
+    /// Records a mouse button release.
+    pub fn mouse_up(&mut self, button: MouseButton) {
+        match button {
+            MouseButton::Left => {
+                if self.left_down {
+                    self.left_released = true;
+                }
+                self.left_down = false;
+            }
+            MouseButton::Right => {
+                if self.right_down {
+                    self.right_released = true;
+                }
+                self.right_down = false;
+            }
+            MouseButton::Middle => {
+                self.middle_down = false;
+            }
+        }
+    }
+
+    /// Accumulates mouse wheel / trackpad scroll delta in logical pixels.
+    pub fn add_scroll(&mut self, dx: f32, dy: f32) {
+        self.scroll_delta.x += dx;
+        self.scroll_delta.y += dy;
+    }
+
+    /// Records a pressed navigation/editing [`Key`].
+    pub fn press_key(&mut self, key: Key) {
+        self.keys_pressed.push(key);
+    }
+
+    /// Appends typed UTF-8 text to this frame's input buffer.
+    pub fn push_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            if !ch.is_control() {
+                self.text_input.push(ch);
+            }
+        }
+    }
+
+    /// Appends a single typed Unicode character (ignoring control characters).
+    pub fn push_char(&mut self, ch: char) {
+        if !ch.is_control() {
+            self.text_input.push(ch);
+        }
+    }
+
+    /// Returns `true` if `key` was pressed during this frame.
+    pub fn key_pressed(&self, key: Key) -> bool {
+        for &k in self.keys_pressed.iter() {
+            if k == key {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Takes any text copied/cut by a widget during the last frame (for writing to OS clipboard).
+    pub fn take_clipboard_output(&mut self) -> Option<String> {
+        self.clipboard_output.take()
+    }
+
+    /// Clears transient per-frame deltas and edges (called automatically at the end of each
+    /// [`crate::Context::run`] frame).
+    pub(crate) fn end_frame(&mut self) {
+        self.mouse_delta = Vec2::ZERO;
+        self.scroll_delta = Vec2::ZERO;
+        self.left_pressed = false;
+        self.left_released = false;
+        self.right_pressed = false;
+        self.right_released = false;
+        self.keys_pressed.clear();
+        self.text_input.clear();
+    }
+
+    /// Translates a `window::Event` directly into this [`InputState`].
+    #[cfg(feature = "window")]
+    pub fn handle_window_event(&mut self, event: &window::Event) {
+        match event {
+            window::Event::CursorMoved { x, y } => {
+                self.set_mouse_pos(*x as f32, *y as f32);
+            }
+            window::Event::MouseInput { button, state } => {
+                let btn = match button {
+                    window::MouseButton::Left => Some(MouseButton::Left),
+                    window::MouseButton::Right => Some(MouseButton::Right),
+                    window::MouseButton::Middle => Some(MouseButton::Middle),
+                    window::MouseButton::Other(_) => None,
+                };
+                if let Some(b) = btn {
+                    match state {
+                        window::ElementState::Pressed => self.mouse_down(b),
+                        window::ElementState::Released => self.mouse_up(b),
+                    }
+                }
+            }
+            window::Event::MouseWheel { delta_x, delta_y } => {
+                self.add_scroll((*delta_x as f32) * 24.0, (*delta_y as f32) * 24.0);
+            }
+            window::Event::KeyboardInput {
+                key,
+                state,
+                modifiers,
+            } => {
+                self.modifiers = Modifiers {
+                    shift: modifiers.shift,
+                    ctrl: modifiers.ctrl,
+                    alt: modifiers.alt,
+                    meta: modifiers.meta,
+                };
+                if *state == window::ElementState::Pressed {
+                    let mapped = match key {
+                        window::KeyCode::Backspace => Some(Key::Backspace),
+                        window::KeyCode::Enter => Some(Key::Enter),
+                        window::KeyCode::Escape => Some(Key::Escape),
+                        window::KeyCode::Tab => Some(Key::Tab),
+                        window::KeyCode::Space => Some(Key::Space),
+                        window::KeyCode::ArrowLeft => Some(Key::ArrowLeft),
+                        window::KeyCode::ArrowRight => Some(Key::ArrowRight),
+                        window::KeyCode::ArrowUp => Some(Key::ArrowUp),
+                        window::KeyCode::ArrowDown => Some(Key::ArrowDown),
+                        window::KeyCode::KeyA => Some(Key::A),
+                        window::KeyCode::KeyC => Some(Key::C),
+                        window::KeyCode::KeyV => Some(Key::V),
+                        window::KeyCode::KeyX => Some(Key::X),
+                        _ => None,
+                    };
+                    if let Some(k) = mapped {
+                        self.press_key(k);
+                    }
+                }
+            }
+            window::Event::CharInput(ch) => {
+                self.push_char(*ch);
+            }
+            window::Event::Ime(window::ImeEvent::Preedit(s, _)) => {
+                if s.is_empty() {
+                    self.ime_preedit = None;
+                } else {
+                    self.ime_preedit = Some(s.clone());
+                }
+            }
+            window::Event::Ime(window::ImeEvent::Commit(s)) => {
+                self.ime_preedit = None;
+                self.push_text(s);
+            }
+            window::Event::Ime(window::ImeEvent::Disabled) => {
+                self.ime_preedit = None;
+            }
+            _ => {}
+        }
+    }
+}

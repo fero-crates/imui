@@ -1,0 +1,47 @@
+//! Hierarchical widget identity hashing for cross-frame state persistence.
+
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+
+/// Stable 64-bit identifier uniquely addressing an immediate-mode widget across frames.
+///
+/// Built hierarchically from scope seeds and labels via FNV-1a hashing so widgets inside
+/// loops or reusable helper functions never collide when scoped with [`crate::Ui::push_id`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct WidgetId(pub u64);
+
+impl WidgetId {
+    /// Root namespace identifier.
+    pub const ROOT: WidgetId = WidgetId(FNV_OFFSET);
+
+    /// Hashes a top-level string label into a [`WidgetId`].
+    #[inline]
+    pub fn new(label: &str) -> WidgetId {
+        WidgetId::ROOT.child(label)
+    }
+
+    /// Derives a child [`WidgetId`] by mixing `label` into `self`.
+    #[inline]
+    pub fn child(self, label: &str) -> WidgetId {
+        let mut h = self.0;
+        for &b in label.as_bytes().iter() {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(FNV_PRIME);
+        WidgetId(h)
+    }
+
+    /// Derives a child [`WidgetId`] by mixing an integer index into `self`.
+    #[inline]
+    pub fn index(self, idx: usize) -> WidgetId {
+        let mut h = self.0;
+        let bytes = (idx as u64).to_le_bytes();
+        for &b in bytes.iter() {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        WidgetId(h)
+    }
+}

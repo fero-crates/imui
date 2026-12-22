@@ -1,0 +1,544 @@
+//! Virtual scrolling large lists, data tables, and interactive draggable splitters.
+
+use canvas::{Paint, Rect, TextAlign, TextBaseline};
+
+use crate::{input::CursorIcon, layout::LayoutFrame, theme::WidgetState, ui::Ui};
+
+/// Column definition for [`Ui::table`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TableColumn<'a> {
+    /// Column header label.
+    pub header: &'a str,
+    /// Column width in logical pixels (if `<= 0.0`, shares remaining table width evenly).
+    pub width: f32,
+}
+
+impl<'a> TableColumn<'a> {
+    /// Creates a [`TableColumn`] with `header` and fixed `width` in logical pixels.
+    #[inline]
+    pub const fn new(header: &'a str, width: f32) -> TableColumn<'a> {
+        TableColumn { header, width }
+    }
+
+    /// Creates a flexible [`TableColumn`] that shares remaining table width evenly.
+    #[inline]
+    pub const fn flex(header: &'a str) -> TableColumn<'a> {
+        TableColumn { header, width: 0.0 }
+    }
+}
+
+impl<'a> Ui<'a> {
+    /// High-performance virtualized vertical scroll list supporting tens of thousands of rows in
+    /// `O(visible_rows)` time.
+    ///
+    /// Only invokes `render_row(ui, row_index)` for rows currently intersecting the visible
+    /// viewport of height `viewport_height`. Each row is automatically scoped with
+    /// `push_id_index(row_index)`.
+    pub fn virtual_list<F>(
+        &mut self,
+        id: &str,
+        total_rows: usize,
+        row_height: f32,
+        viewport_height: f32,
+        mut render_row: F,
+    ) where
+        F: FnMut(&mut Ui<'a>, usize),
+    {
+        let vid = self.current_id().child("vlist").child(id);
+        let theme = self.theme().clone();
+        let avail = self.available_rect();
+        let rect = self.allocate_rect(avail.width, viewport_height.max(24.0));
+        let rh = row_height.max(12.0);
+        let content_h = (total_rows as f32) * rh;
+        let max_scroll = (content_h - rect.height).max(0.0);
+
+        let scroll_key = vid.child("y");
+        let grab_key = vid.child("grab");
+        let mut scroll_y = self
+            .memory
+            .get_float(scroll_key, 0.0)
+            .clamp(0.0, max_scroll);
+
+        let mpos = self.input.mouse_pos;
+        if self.is_enabled()
+            && !self.is_blocked_at(mpos)
+            && rect.contains(mpos)
+            && self.input.scroll_delta.y.abs() > 0.01
+        {
+            scroll_y = (scroll_y - self.input.scroll_delta.y).clamp(0.0, max_scroll);
+        }
+
+        let sb_w = theme.metrics.scrollbar_width;
+        let need_sb = content_h > rect.height + 1.0;
+        let track = Rect::new(rect.right() - sb_w, rect.y + 2.0, sb_w, rect.height - 4.0);
+        let hit_track = Rect::new(track.x - 2.0, track.y, track.width + 4.0, track.height);
+        let mut sb_state = WidgetState::default();
+
+        if need_sb {
+            let frac = (rect.height / content_h).clamp(0.08, 1.0);
+            let thumb_h = (track.height * frac).max(18.0);
+            let travel = (track.height - thumb_h).max(1.0);
+            let cur_thumb_y = track.y + (scroll_y / max_scroll.max(1.0)) * travel;
+
+            let sb_id = vid.child("thumb");
+            let (resp, st) = self.interact_rect(sb_id, hit_track, CursorIcon::Grab);
+            sb_state = st;
+            if resp.active && self.input.left_pressed {
+                let grab_off = if mpos.y >= cur_thumb_y && mpos.y <= cur_thumb_y + thumb_h {
+                    mpos.y - cur_thumb_y
+                } else {
+                    thumb_h * 0.5
+                };
+                self.memory.set_float(grab_key, grab_off);
+            }
+            if resp.active && self.input.left_down {
+                let grab_off = self.memory.get_float(grab_key, thumb_h * 0.5);
+                let target_t = ((mpos.y - track.y - grab_off) / travel).clamp(0.0, 1.0);
+                scroll_y = target_t * max_scroll;
+            }
+        }
+
+        let content_w = if need_sb {
+            (rect.width - sb_w - 6.0).max(10.0)
+        } else {
+            rect.width
+        };
+
+        let clip = self.cur_layout().clip.intersect(rect);
+        self.canvas.save();
+        self.canvas.clip_rect(clip);
+        if total_rows > 0 {
+            let first = ((scroll_y / rh).floor().max(0.0) as usize).min(total_rows);
+            let last =
+                ((((scroll_y + rect.height) / rh).ceil().max(0.0) as usize) + 1).min(total_rows);
+            self.id_stack.push(vid);
+            for row in first..last {
+                let ry = rect.y + (row as f32) * rh - scroll_y;
+                let row_bounds = Rect::new(rect.x, ry, content_w, rh);
+                let row_id = self.current_id().index(row);
+                self.id_stack.push(row_id);
+                self.layout_stack.push(LayoutFrame::horizontal(
+                    row_bounds,
+                    theme.metrics.item_spacing,
+                    clip,
+                ));
+                render_row(&mut *self, row);
+                self.layout_stack.pop();
+                self.id_stack.pop();
+            }
+            self.id_stack.pop();
+        }
+        self.canvas.restore();
+
+        if need_sb {
+            let frac = (rect.height / content_h).clamp(0.08, 1.0);
+            let thumb_h = (track.height * frac).max(18.0);
+            let travel = (track.height - thumb_h).max(1.0);
+            let thumb = Rect::new(
+                track.x,
+                track.y + (scroll_y / max_scroll.max(1.0)) * travel,
+                track.width,
+                thumb_h,
+            );
+            self.painter
+                .paint_scrollbar(self.canvas, track, thumb, sb_state, &theme);
+        }
+        self.memory.set_float(scroll_key, scroll_y);
+    }
+
+    /// Virtualized data table with sticky column headers, alternating row shading, column
+    /// hairlines, and clipped per-cell `Ui` scopes (`render_cell(ui, row, col)`).
+    pub fn table<F>(
+        &mut self,
+        id: &str,
+        columns: &[TableColumn<'_>],
+        total_rows: usize,
+        row_height: f32,
+        height: f32,
+        mut render_cell: F,
+    ) where
+        F: FnMut(&mut Ui<'a>, usize, usize),
+    {
+        if columns.is_empty() {
+            return;
+        }
+        let tid = self.current_id().child("tbl").child(id);
+        let theme = self.theme().clone();
+        let avail = self.available_rect();
+        let total_h = height.max(56.0);
+        let rect = self.allocate_rect(avail.width, total_h);
+        let header_h = (theme.metrics.row_height - 2.0).max(24.0);
+        let body_h = (rect.height - header_h).max(24.0);
+        let rh = row_height.max(20.0);
+
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let rad = m.corner_radius.min(8.0);
+        self.canvas
+            .fill_round_rect(rect, rad, Paint::Solid(p.bg_input.mul_alpha(0.75)));
+
+        let content_h = (total_rows as f32) * rh;
+        let need_sb = content_h > body_h + 1.0;
+        let sb_w = m.scrollbar_width;
+        let cols_total_w = if need_sb {
+            (rect.width - sb_w - 6.0).max(24.0)
+        } else {
+            rect.width
+        };
+
+        // Resolve fixed and flex column widths
+        let mut fixed_sum = 0.0f32;
+        let mut flex_cnt = 0usize;
+        for c in columns.iter() {
+            if c.width > 0.0 {
+                fixed_sum += c.width;
+            } else {
+                flex_cnt += 1;
+            }
+        }
+        let flex_w = if flex_cnt > 0 {
+            ((cols_total_w - fixed_sum).max(24.0 * (flex_cnt as f32))) / (flex_cnt as f32)
+        } else {
+            0.0
+        };
+        let mut col_widths = Vec::with_capacity(columns.len());
+        for c in columns.iter() {
+            col_widths.push(if c.width > 0.0 { c.width } else { flex_w });
+        }
+
+        // Sticky header strip (only top corners rounded; bottom edge flush with divider)
+        let hdr_rect = Rect::new(rect.x, rect.y, rect.width, header_h);
+        self.canvas.save();
+        self.canvas
+            .clip_rect(self.cur_layout().clip.intersect(rect));
+        self.canvas
+            .fill_round_rect(hdr_rect, rad, Paint::Solid(p.bg_titlebar));
+        if rad > 0.5 && hdr_rect.height > rad {
+            self.canvas.fill_rect(
+                Rect::new(hdr_rect.x, hdr_rect.bottom() - rad, hdr_rect.width, rad),
+                Paint::Solid(p.bg_titlebar),
+            );
+        }
+        self.canvas.draw_line(
+            hdr_rect.x,
+            hdr_rect.bottom(),
+            hdr_rect.right(),
+            hdr_rect.bottom(),
+            p.border,
+            1.0,
+        );
+
+        let mut cx = rect.x;
+        self.canvas.set_font_id(m.font_id);
+        self.canvas.set_text_align(TextAlign::Left);
+        self.canvas.set_text_baseline(TextBaseline::Middle);
+        for (ci, col) in columns.iter().enumerate() {
+            let cw = col_widths[ci];
+            self.canvas.draw_text(
+                col.header,
+                cx + 8.0,
+                hdr_rect.center().y,
+                m.font_size - 0.5,
+                p.text_muted,
+            );
+            if ci > 0 {
+                self.canvas.draw_line(
+                    cx,
+                    rect.y + 4.0,
+                    cx,
+                    rect.bottom() - 4.0,
+                    p.border.mul_alpha(0.55),
+                    1.0,
+                );
+            }
+            cx += cw;
+        }
+        self.canvas.restore();
+
+        // Virtualized table body
+        let body_rect = Rect::new(rect.x, rect.y + header_h, rect.width, body_h);
+        let max_scroll = (content_h - body_h).max(0.0);
+        let scroll_key = tid.child("y");
+        let grab_key = tid.child("grab");
+        let mut scroll_y = self
+            .memory
+            .get_float(scroll_key, 0.0)
+            .clamp(0.0, max_scroll);
+
+        let mpos = self.input.mouse_pos;
+        if self.is_enabled()
+            && !self.is_blocked_at(mpos)
+            && body_rect.contains(mpos)
+            && self.input.scroll_delta.y.abs() > 0.01
+        {
+            scroll_y = (scroll_y - self.input.scroll_delta.y).clamp(0.0, max_scroll);
+        }
+
+        let track = Rect::new(
+            body_rect.right() - sb_w,
+            body_rect.y + 2.0,
+            sb_w,
+            body_rect.height - 4.0,
+        );
+        let hit_track = Rect::new(track.x - 2.0, track.y, track.width + 4.0, track.height);
+        let mut sb_state = WidgetState::default();
+        if need_sb {
+            let frac = (body_h / content_h).clamp(0.08, 1.0);
+            let thumb_h = (track.height * frac).max(18.0);
+            let travel = (track.height - thumb_h).max(1.0);
+            let cur_thumb_y = track.y + (scroll_y / max_scroll.max(1.0)) * travel;
+            let (resp, st) = self.interact_rect(tid.child("thumb"), hit_track, CursorIcon::Grab);
+            sb_state = st;
+            if resp.active && self.input.left_pressed {
+                let grab_off = if mpos.y >= cur_thumb_y && mpos.y <= cur_thumb_y + thumb_h {
+                    mpos.y - cur_thumb_y
+                } else {
+                    thumb_h * 0.5
+                };
+                self.memory.set_float(grab_key, grab_off);
+            }
+            if resp.active && self.input.left_down {
+                let grab_off = self.memory.get_float(grab_key, thumb_h * 0.5);
+                let target_t = ((mpos.y - track.y - grab_off) / travel).clamp(0.0, 1.0);
+                scroll_y = target_t * max_scroll;
+            }
+        }
+
+        let body_clip = self.cur_layout().clip.intersect(body_rect);
+        self.canvas.save();
+        self.canvas.clip_rect(body_clip);
+        if total_rows > 0 {
+            let first = ((scroll_y / rh).floor().max(0.0) as usize).min(total_rows);
+            let last = ((((scroll_y + body_h) / rh).ceil().max(0.0) as usize) + 1).min(total_rows);
+            self.id_stack.push(tid);
+            for row in first..last {
+                let ry = body_rect.y + (row as f32) * rh - scroll_y;
+                let row_rect = Rect::new(body_rect.x, ry, cols_total_w, rh);
+                let row_hov = !self.is_blocked_at(mpos)
+                    && body_clip.contains(mpos)
+                    && row_rect.contains(mpos);
+                if row_hov {
+                    self.canvas
+                        .fill_rect(row_rect, Paint::Solid(p.accent.with_alpha(0.14)));
+                } else if (row & 1) == 1 {
+                    self.canvas
+                        .fill_rect(row_rect, Paint::Solid(p.bg_widget.mul_alpha(0.28)));
+                }
+
+                let mut cell_x = body_rect.x;
+                let row_id = self.current_id().index(row);
+                self.id_stack.push(row_id);
+                for ci in 0..columns.len() {
+                    let cw = col_widths[ci];
+                    let cell_bounds = Rect::new(cell_x + 6.0, ry, (cw - 12.0).max(4.0), rh);
+                    let cell_clip = body_clip.intersect(Rect::new(cell_x, ry, cw, rh));
+                    self.canvas.save();
+                    self.canvas.clip_rect(cell_clip);
+                    let cid = self.current_id().index(ci);
+                    self.id_stack.push(cid);
+                    self.layout_stack
+                        .push(LayoutFrame::horizontal(cell_bounds, 4.0, cell_clip));
+                    render_cell(&mut *self, row, ci);
+                    self.layout_stack.pop();
+                    self.id_stack.pop();
+                    self.canvas.restore();
+                    cell_x += cw;
+                }
+                self.id_stack.pop();
+            }
+            self.id_stack.pop();
+        }
+        self.canvas.restore();
+
+        if need_sb {
+            let frac = (body_h / content_h).clamp(0.08, 1.0);
+            let thumb_h = (track.height * frac).max(18.0);
+            let travel = (track.height - thumb_h).max(1.0);
+            let thumb = Rect::new(
+                track.x,
+                track.y + (scroll_y / max_scroll.max(1.0)) * travel,
+                track.width,
+                thumb_h,
+            );
+            self.painter
+                .paint_scrollbar(self.canvas, track, thumb, sb_state, &theme);
+        }
+        self.canvas
+            .stroke_round_rect(rect, rad, Paint::Solid(p.border), 1.0);
+        self.memory.set_float(scroll_key, scroll_y);
+    }
+
+    /// Splits the remaining available area horizontally (left / right) with an interactive
+    /// draggable divider bar that updates `ratio` (`0.0..=1.0`), respecting `min_px` on both panes.
+    pub fn split_horizontal<FL, FR>(
+        &mut self,
+        id: &str,
+        ratio: &mut f32,
+        min_px: f32,
+        left: FL,
+        right: FR,
+    ) where
+        FL: FnOnce(&mut Ui<'a>),
+        FR: FnOnce(&mut Ui<'a>),
+    {
+        let sid = self.current_id().child("hspl").child(id);
+        let theme = self.theme().clone();
+        let avail = self.available_rect();
+        let rect = self.allocate_rect(avail.width, avail.height);
+        let bar_w = 8.0f32;
+        let usable = (rect.width - bar_w).max(2.0);
+        let min_r = (min_px / usable).clamp(0.05, 0.45);
+        *ratio = ratio.clamp(min_r, 1.0 - min_r);
+
+        let left_w = usable * (*ratio);
+        let bar_rect = Rect::new(rect.x + left_w, rect.y, bar_w, rect.height);
+        let (resp, st) = self.interact_rect(sid.child("bar"), bar_rect, CursorIcon::ResizeH);
+        if resp.active && self.input.left_down {
+            let next_r = ((self.input.mouse_pos.x - rect.x - bar_w * 0.5) / usable)
+                .clamp(min_r, 1.0 - min_r);
+            *ratio = next_r;
+        }
+
+        let final_left_w = usable * (*ratio);
+        let final_bar_x = rect.x + final_left_w;
+        let right_x = final_bar_x + bar_w;
+        let right_w = (rect.right() - right_x).max(1.0);
+
+        let left_bounds = Rect::new(rect.x, rect.y, final_left_w.max(1.0), rect.height);
+        let right_bounds = Rect::new(right_x, rect.y, right_w, rect.height);
+        let parent_clip = self.cur_layout().clip;
+
+        // Left pane
+        let lclip = parent_clip.intersect(left_bounds);
+        self.canvas.save();
+        self.canvas.clip_rect(lclip);
+        self.id_stack.push(sid.child("L"));
+        self.layout_stack.push(LayoutFrame::vertical(
+            left_bounds,
+            theme.metrics.item_spacing,
+            lclip,
+        ));
+        left(&mut *self);
+        self.layout_stack.pop();
+        self.id_stack.pop();
+        self.canvas.restore();
+
+        // Right pane
+        let rclip = parent_clip.intersect(right_bounds);
+        self.canvas.save();
+        self.canvas.clip_rect(rclip);
+        self.id_stack.push(sid.child("R"));
+        self.layout_stack.push(LayoutFrame::vertical(
+            right_bounds,
+            theme.metrics.item_spacing,
+            rclip,
+        ));
+        right(&mut *self);
+        self.layout_stack.pop();
+        self.id_stack.pop();
+        self.canvas.restore();
+
+        // Divider bar grip visual
+        let p = &theme.palette;
+        let grip_col = p.border.lerp(
+            p.accent,
+            (st.hover_t * 0.7 + st.active_t * 0.9).clamp(0.0, 1.0),
+        );
+        let cx = final_bar_x + bar_w * 0.5;
+        self.canvas
+            .draw_line(cx, rect.y + 4.0, cx, rect.bottom() - 4.0, grip_col, 1.5);
+        let pill_h = 28.0f32.min(rect.height * 0.4);
+        self.canvas.fill_round_rect(
+            Rect::new(cx - 1.5, rect.center().y - pill_h * 0.5, 3.0, pill_h),
+            1.5,
+            Paint::Solid(grip_col),
+        );
+    }
+
+    /// Splits the remaining available area vertically (top / bottom) with an interactive draggable
+    /// divider bar that updates `ratio` (`0.0..=1.0`), respecting `min_px` on both panes.
+    pub fn split_vertical<FT, FB>(
+        &mut self,
+        id: &str,
+        ratio: &mut f32,
+        min_px: f32,
+        top: FT,
+        bottom: FB,
+    ) where
+        FT: FnOnce(&mut Ui<'a>),
+        FB: FnOnce(&mut Ui<'a>),
+    {
+        let sid = self.current_id().child("vspl").child(id);
+        let theme = self.theme().clone();
+        let avail = self.available_rect();
+        let rect = self.allocate_rect(avail.width, avail.height);
+        let bar_h = 8.0f32;
+        let usable = (rect.height - bar_h).max(2.0);
+        let min_r = (min_px / usable).clamp(0.05, 0.45);
+        *ratio = ratio.clamp(min_r, 1.0 - min_r);
+
+        let top_h = usable * (*ratio);
+        let bar_rect = Rect::new(rect.x, rect.y + top_h, rect.width, bar_h);
+        let (resp, st) = self.interact_rect(sid.child("bar"), bar_rect, CursorIcon::ResizeV);
+        if resp.active && self.input.left_down {
+            let next_r = ((self.input.mouse_pos.y - rect.y - bar_h * 0.5) / usable)
+                .clamp(min_r, 1.0 - min_r);
+            *ratio = next_r;
+        }
+
+        let final_top_h = usable * (*ratio);
+        let final_bar_y = rect.y + final_top_h;
+        let bot_y = final_bar_y + bar_h;
+        let bot_h = (rect.bottom() - bot_y).max(1.0);
+
+        let top_bounds = Rect::new(rect.x, rect.y, rect.width, final_top_h.max(1.0));
+        let bot_bounds = Rect::new(rect.x, bot_y, rect.width, bot_h);
+        let parent_clip = self.cur_layout().clip;
+
+        // Top pane
+        let tclip = parent_clip.intersect(top_bounds);
+        self.canvas.save();
+        self.canvas.clip_rect(tclip);
+        self.id_stack.push(sid.child("T"));
+        self.layout_stack.push(LayoutFrame::vertical(
+            top_bounds,
+            theme.metrics.item_spacing,
+            tclip,
+        ));
+        top(&mut *self);
+        self.layout_stack.pop();
+        self.id_stack.pop();
+        self.canvas.restore();
+
+        // Bottom pane
+        let bclip = parent_clip.intersect(bot_bounds);
+        self.canvas.save();
+        self.canvas.clip_rect(bclip);
+        self.id_stack.push(sid.child("B"));
+        self.layout_stack.push(LayoutFrame::vertical(
+            bot_bounds,
+            theme.metrics.item_spacing,
+            bclip,
+        ));
+        bottom(&mut *self);
+        self.layout_stack.pop();
+        self.id_stack.pop();
+        self.canvas.restore();
+
+        // Divider bar grip visual
+        let p = &theme.palette;
+        let grip_col = p.border.lerp(
+            p.accent,
+            (st.hover_t * 0.7 + st.active_t * 0.9).clamp(0.0, 1.0),
+        );
+        let cy = final_bar_y + bar_h * 0.5;
+        self.canvas
+            .draw_line(rect.x + 4.0, cy, rect.right() - 4.0, cy, grip_col, 1.5);
+        let pill_w = 28.0f32.min(rect.width * 0.4);
+        self.canvas.fill_round_rect(
+            Rect::new(rect.center().x - pill_w * 0.5, cy - 1.5, pill_w, 3.0),
+            1.5,
+            Paint::Solid(grip_col),
+        );
+    }
+}
