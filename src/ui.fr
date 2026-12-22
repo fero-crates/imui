@@ -1606,7 +1606,7 @@ impl<'a> Ui<'a> {
     pub fn button_styled(&mut self, label: &str, kind: ButtonKind, width: Option<f32>) -> Response {
         let bid = self.current_id().child("btn").child(label);
         let theme = self.theme().clone();
-        let auto_w = self.measure_text_width(label, theme.metrics.font_size) + 26.0;
+        let auto_w = self.measure_text_width(label, theme.metrics.font_size) + 32.0;
         let w = match width {
             Some(fixed) => fixed,
             None => match self.cur_layout().dir {
@@ -1885,7 +1885,9 @@ impl<'a> Ui<'a> {
 
         let span = (max - min).max(1e-6);
         if resp.active && self.input.left_down {
-            let t = ((self.input.mouse_pos.x - rect.x) / rect.width.max(1.0)).clamp(0.0, 1.0);
+            let inset = 8.0f32;
+            let track_w = (rect.width - inset * 2.0).max(1.0);
+            let t = ((self.input.mouse_pos.x - (rect.x + inset)) / track_w).clamp(0.0, 1.0);
             let next = min + t * span;
             if (next - *value).abs() > 1e-6 {
                 *value = next;

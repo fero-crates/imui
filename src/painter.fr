@@ -60,29 +60,24 @@ pub trait StylePainter {
         }
         if let Some(t) = title {
             let bar_h = m.titlebar_height;
-            canvas.fill_round_rect(
-                Rect::new(rect.x + 12.0, rect.y + (bar_h - 14.0) * 0.5, 3.0, 14.0),
-                1.5,
-                Paint::Solid(p.accent),
-            );
             canvas.save();
             canvas.set_font_id(m.font_id);
             canvas.set_text_align(TextAlign::Left);
             canvas.set_text_baseline(TextBaseline::Middle);
             canvas.draw_text(
                 t,
-                rect.x + 22.0,
+                rect.x + m.panel_padding.left,
                 rect.y + bar_h * 0.5,
-                m.heading_size - 1.0,
+                m.heading_size - 0.5,
                 p.text,
             );
             canvas.restore();
             canvas.draw_line(
-                rect.x + 10.0,
+                rect.x + 1.0,
                 rect.y + bar_h,
-                rect.right() - 10.0,
+                rect.right() - 1.0,
                 rect.y + bar_h,
-                p.border,
+                p.border.mul_alpha(0.75),
                 1.0,
             );
         }
@@ -223,15 +218,27 @@ pub trait StylePainter {
         }
 
         if bg.a > 0.005 {
-            canvas.fill_round_rect(rect, m.corner_radius, Paint::Solid(bg));
+            let top_col = bg.lerp(Color::WHITE, if state.active { 0.0 } else { 0.04 });
+            canvas.fill_round_rect(
+                rect,
+                m.corner_radius,
+                Paint::linear_gradient(rect.x, rect.y, rect.x, rect.bottom(), top_col, bg),
+            );
         }
         if draw_border && m.border_width > 0.0 {
             let bcol = if state.hovered || state.focused {
-                p.border_focus.with_alpha(0.6)
+                p.border_focus.with_alpha(0.65)
             } else {
                 p.border
             };
             canvas.stroke_round_rect(rect, m.corner_radius, Paint::Solid(bcol), m.border_width);
+        } else if !draw_border && bg.a > 0.5 {
+            canvas.stroke_round_rect(
+                rect.inset(0.5),
+                m.corner_radius,
+                Paint::Solid(Color::rgba(1.0, 1.0, 1.0, 0.16)),
+                0.9,
+            );
         }
 
         let txt_col = if state.disabled {
@@ -289,13 +296,13 @@ pub trait StylePainter {
 
         if checked {
             let mut chk = Path::new();
-            chk.move_to(box_r.x + box_sz * 0.24, box_r.y + box_sz * 0.52);
-            chk.line_to(box_r.x + box_sz * 0.44, box_r.y + box_sz * 0.72);
-            chk.line_to(box_r.x + box_sz * 0.78, box_r.y + box_sz * 0.30);
+            chk.move_to(box_r.x + box_sz * 0.25, box_r.y + box_sz * 0.52);
+            chk.line_to(box_r.x + box_sz * 0.43, box_r.y + box_sz * 0.70);
+            chk.line_to(box_r.x + box_sz * 0.76, box_r.y + box_sz * 0.32);
             canvas.stroke_path(
                 &chk,
                 Paint::Solid(p.text_on_accent.mul_alpha(alpha)),
-                &StrokeStyle::round(2.0),
+                &StrokeStyle::round(1.9),
             );
         }
 
@@ -330,10 +337,10 @@ pub trait StylePainter {
         let alpha = if state.disabled { 0.45 } else { 1.0 };
         let track = Rect::new(rect.right() - tw, rect.center().y - th * 0.5, tw, th);
         let t = on_t.clamp(0.0, 1.0);
-        let track_col = p
-            .bg_widget
+        let off_col = p.bg_input.lerp(p.border.with_alpha(1.0), 0.14);
+        let track_col = off_col
             .lerp(p.accent, t)
-            .lerp(Color::WHITE, state.hover_t * 0.08)
+            .lerp(Color::WHITE, state.hover_t * 0.06)
             .mul_alpha(alpha);
         canvas.fill_round_rect(track, th * 0.5, Paint::Solid(track_col));
         canvas.stroke_round_rect(
@@ -343,8 +350,14 @@ pub trait StylePainter {
             1.0,
         );
 
-        let knob_r = th * 0.36;
+        let knob_r = th * 0.37;
         let kx = track.x + th * 0.5 + (tw - th) * t;
+        canvas.fill_circle(
+            kx,
+            track.center().y + 1.0,
+            knob_r,
+            Paint::Solid(Color::rgba(0.0, 0.0, 0.0, 0.24 * alpha)),
+        );
         canvas.fill_circle(
             kx,
             track.center().y,
@@ -405,14 +418,26 @@ pub trait StylePainter {
         );
         canvas.restore();
 
-        // Bottom track + filled progress + knob
-        let track_h = 6.0f32;
+        // Inset track by thumb radius so the thumb aligns flush with edges at 0% and 100%
+        let inset = 8.0f32;
+        let track_h = 5.0f32;
         let track_y = rect.bottom() - 10.0;
-        let track = Rect::new(rect.x, track_y - track_h * 0.5, rect.width, track_h);
+        let track = Rect::new(
+            rect.x + inset,
+            track_y - track_h * 0.5,
+            (rect.width - inset * 2.0).max(8.0),
+            track_h,
+        );
         canvas.fill_round_rect(
             track,
             track_h * 0.5,
             Paint::Solid(p.bg_input.mul_alpha(alpha)),
+        );
+        canvas.stroke_round_rect(
+            track,
+            track_h * 0.5,
+            Paint::Solid(p.border.mul_alpha(0.65 * alpha)),
+            0.8,
         );
 
         let fill_w = (track.width * f).max(track_h * 0.5);
@@ -425,22 +450,28 @@ pub trait StylePainter {
                     track.y,
                     track.right(),
                     track.y,
-                    p.accent.mul_alpha(0.75 * alpha),
+                    p.accent.mul_alpha(0.82 * alpha),
                     p.accent_hover.mul_alpha(alpha),
                 ),
             );
         }
 
         let thumb_x = track.x + track.width * f;
-        let thumb_r = 7.0 + state.hover_t * 1.2 + state.active_t * 0.8;
+        let thumb_r = 6.5 + state.hover_t * 1.0 + state.active_t * 0.6;
         if !state.disabled && (state.hovered || state.active) {
             canvas.fill_circle(
                 thumb_x,
                 track_y,
                 thumb_r + 3.5,
-                Paint::Solid(p.accent.with_alpha(0.24)),
+                Paint::Solid(p.accent.with_alpha(0.22)),
             );
         }
+        canvas.fill_circle(
+            thumb_x,
+            track_y + 1.2,
+            thumb_r + 0.5,
+            Paint::Solid(Color::rgba(0.0, 0.0, 0.0, 0.26 * alpha)),
+        );
         canvas.fill_circle(
             thumb_x,
             track_y,
@@ -487,16 +518,26 @@ pub trait StylePainter {
         }
         canvas.stroke_round_rect(rect, rad, Paint::Solid(p.border), 1.0);
         if !label.is_empty() {
+            let txt_col = if f >= 0.45 { Color::WHITE } else { p.text };
             canvas.save();
             canvas.set_font_id(m.font_id);
             canvas.set_text_align(TextAlign::Center);
             canvas.set_text_baseline(TextBaseline::Middle);
+            if f >= 0.45 {
+                canvas.draw_text(
+                    label,
+                    rect.center().x,
+                    rect.center().y + 0.8,
+                    m.font_size - 1.0,
+                    Color::rgba(0.0, 0.0, 0.0, 0.35),
+                );
+            }
             canvas.draw_text(
                 label,
                 rect.center().x,
                 rect.center().y,
                 m.font_size - 1.0,
-                p.text,
+                txt_col,
             );
             canvas.restore();
         }
@@ -613,24 +654,24 @@ pub trait StylePainter {
         );
         canvas.restore();
 
-        // Right dropdown arrow
+        // Crisp V-chevron dropdown indicator (consistent with collapsing & window chevrons)
         let ax = rect.right() - 14.0;
         let ay = rect.center().y;
-        let mut tri = Path::new();
+        let mut chev = Path::new();
         if open {
-            tri.polygon(&[
-                Vec2::new(ax - 4.0, ay + 2.0),
-                Vec2::new(ax + 4.0, ay + 2.0),
-                Vec2::new(ax, ay - 3.0),
-            ]);
+            chev.move_to(ax - 4.0, ay + 2.0);
+            chev.line_to(ax, ay - 2.5);
+            chev.line_to(ax + 4.0, ay + 2.0);
         } else {
-            tri.polygon(&[
-                Vec2::new(ax - 4.0, ay - 2.0),
-                Vec2::new(ax + 4.0, ay - 2.0),
-                Vec2::new(ax, ay + 3.0),
-            ]);
+            chev.move_to(ax - 4.0, ay - 2.0);
+            chev.line_to(ax, ay + 2.5);
+            chev.line_to(ax + 4.0, ay - 2.0);
         }
-        canvas.fill_path(&tri, Paint::Solid(p.text_muted.mul_alpha(alpha)));
+        canvas.stroke_path(
+            &chev,
+            Paint::Solid(p.text_muted.mul_alpha(alpha)),
+            &StrokeStyle::round(1.6),
+        );
     }
 
     /// Paints an open or animating dropdown combo-box popup menu.
@@ -715,7 +756,7 @@ pub trait StylePainter {
         );
     }
 
-    /// Paints a single tab item inside a segmented tab bar.
+    /// Paints a single tab item inside a segmented tab bar (modern elevated pill control).
     fn paint_tab(
         &self,
         canvas: &mut Canvas,
@@ -728,25 +769,29 @@ pub trait StylePainter {
         let p = &theme.palette;
         let m = &theme.metrics;
         let alpha = if state.disabled { 0.45 } else { 1.0 };
-        let bg = if selected {
-            p.accent.with_alpha(0.22)
-        } else {
-            Color::TRANSPARENT.lerp(p.bg_widget_hover.mul_alpha(0.55), state.hover_t)
-        }
-        .mul_alpha(alpha);
-        if bg.a > 0.005 {
-            canvas.fill_round_rect(rect, m.corner_radius, Paint::Solid(bg));
-        }
+        let rad = (m.corner_radius - 1.5).max(3.0).min(rect.height * 0.45);
         if selected {
             canvas.fill_round_rect(
-                Rect::new(
-                    rect.x + 6.0,
-                    rect.bottom() - 2.5,
-                    (rect.width - 12.0).max(4.0),
-                    2.5,
-                ),
-                1.25,
-                Paint::Solid(p.accent.mul_alpha(alpha)),
+                Rect::new(rect.x, rect.y + 1.0, rect.width, rect.height),
+                rad,
+                Paint::Solid(Color::rgba(0.0, 0.0, 0.0, 0.14 * alpha)),
+            );
+            canvas.fill_round_rect(
+                rect,
+                rad,
+                Paint::Solid(p.bg_widget_hover.lerp(p.bg_window, 0.25).mul_alpha(alpha)),
+            );
+            canvas.stroke_round_rect(
+                rect,
+                rad,
+                Paint::Solid(p.border.mul_alpha(0.85 * alpha)),
+                0.9,
+            );
+        } else if state.hover_t > 0.01 {
+            canvas.fill_round_rect(
+                rect,
+                rad,
+                Paint::Solid(p.bg_widget.mul_alpha(state.hover_t * 0.45 * alpha)),
             );
         }
         canvas.save();
@@ -754,7 +799,7 @@ pub trait StylePainter {
         canvas.set_text_align(TextAlign::Center);
         canvas.set_text_baseline(TextBaseline::Middle);
         let col = if selected {
-            p.accent
+            p.text
         } else {
             p.text_muted.lerp(p.text, state.hover_t)
         }
@@ -794,7 +839,7 @@ pub trait StylePainter {
         canvas.restore();
     }
 
-    /// Paints a vertical scrollbar track and thumb.
+    /// Paints a sleek modern floating vertical scrollbar (subtle track only on hover).
     fn paint_scrollbar(
         &self,
         canvas: &mut Canvas,
@@ -804,16 +849,25 @@ pub trait StylePainter {
         theme: &Theme,
     ) {
         let p = &theme.palette;
+        let hi = (state.hover_t * 0.6 + state.active_t * 0.8).clamp(0.0, 1.0);
+        if hi > 0.02 {
+            canvas.fill_round_rect(
+                track,
+                track.width * 0.5,
+                Paint::Solid(p.bg_input.mul_alpha(0.45 * hi)),
+            );
+        }
+        let thumb_w = (thumb.width * (0.72 + 0.28 * hi)).max(3.5);
+        let tx = thumb.right() - thumb_w;
+        let col = p
+            .text_muted
+            .with_alpha(0.28)
+            .lerp(p.accent.with_alpha(0.82), hi);
         canvas.fill_round_rect(
-            track,
-            track.width * 0.5,
-            Paint::Solid(p.bg_input.mul_alpha(0.5)),
+            Rect::new(tx, thumb.y, thumb_w, thumb.height),
+            thumb_w * 0.5,
+            Paint::Solid(col),
         );
-        let col = p.text_muted.with_alpha(0.35).lerp(
-            p.accent.with_alpha(0.85),
-            (state.hover_t * 0.5 + state.active_t * 0.5).clamp(0.0, 1.0),
-        );
-        canvas.fill_round_rect(thumb, thumb.width * 0.5, Paint::Solid(col));
     }
 
     /// Paints a keyboard navigation focus ring around a focused widget (`Tab` / `Shift+Tab`

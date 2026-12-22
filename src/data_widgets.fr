@@ -385,7 +385,7 @@ impl<'a> Ui<'a> {
         let theme = self.theme().clone();
         let avail = self.available_rect();
         let rect = self.allocate_rect(avail.width, avail.height);
-        let bar_w = 8.0f32;
+        let bar_w = 14.0f32;
         let usable = (rect.width - bar_w).max(2.0);
         let min_r = (min_px / usable).clamp(0.05, 0.45);
         *ratio = ratio.clamp(min_r, 1.0 - min_r);
@@ -438,16 +438,22 @@ impl<'a> Ui<'a> {
         self.id_stack.pop();
         self.canvas.restore();
 
-        // Divider bar grip visual
+        // Divider bar grip visual (subtle pill handle, hairline brightens on hover/drag)
         let p = &theme.palette;
-        let grip_col = p.border.lerp(
-            p.accent,
-            (st.hover_t * 0.7 + st.active_t * 0.9).clamp(0.0, 1.0),
-        );
+        let hi = (st.hover_t * 0.7 + st.active_t * 0.9).clamp(0.0, 1.0);
+        let grip_col = p.border.lerp(p.accent, hi);
         let cx = final_bar_x + bar_w * 0.5;
-        self.canvas
-            .draw_line(cx, rect.y + 4.0, cx, rect.bottom() - 4.0, grip_col, 1.5);
-        let pill_h = 28.0f32.min(rect.height * 0.4);
+        if hi > 0.02 {
+            self.canvas.draw_line(
+                cx,
+                rect.y + 6.0,
+                cx,
+                rect.bottom() - 6.0,
+                grip_col.mul_alpha(0.55 * hi),
+                1.2,
+            );
+        }
+        let pill_h = 30.0f32.min(rect.height * 0.35);
         self.canvas.fill_round_rect(
             Rect::new(cx - 1.5, rect.center().y - pill_h * 0.5, 3.0, pill_h),
             1.5,
@@ -472,7 +478,7 @@ impl<'a> Ui<'a> {
         let theme = self.theme().clone();
         let avail = self.available_rect();
         let rect = self.allocate_rect(avail.width, avail.height);
-        let bar_h = 8.0f32;
+        let bar_h = 14.0f32;
         let usable = (rect.height - bar_h).max(2.0);
         let min_r = (min_px / usable).clamp(0.05, 0.45);
         *ratio = ratio.clamp(min_r, 1.0 - min_r);
@@ -525,16 +531,22 @@ impl<'a> Ui<'a> {
         self.id_stack.pop();
         self.canvas.restore();
 
-        // Divider bar grip visual
+        // Divider bar grip visual (subtle pill handle, hairline brightens on hover/drag)
         let p = &theme.palette;
-        let grip_col = p.border.lerp(
-            p.accent,
-            (st.hover_t * 0.7 + st.active_t * 0.9).clamp(0.0, 1.0),
-        );
+        let hi = (st.hover_t * 0.7 + st.active_t * 0.9).clamp(0.0, 1.0);
+        let grip_col = p.border.lerp(p.accent, hi);
         let cy = final_bar_y + bar_h * 0.5;
-        self.canvas
-            .draw_line(rect.x + 4.0, cy, rect.right() - 4.0, cy, grip_col, 1.5);
-        let pill_w = 28.0f32.min(rect.width * 0.4);
+        if hi > 0.02 {
+            self.canvas.draw_line(
+                rect.x + 6.0,
+                cy,
+                rect.right() - 6.0,
+                cy,
+                grip_col.mul_alpha(0.55 * hi),
+                1.2,
+            );
+        }
+        let pill_w = 34.0f32.min(rect.width * 0.35);
         self.canvas.fill_round_rect(
             Rect::new(rect.center().x - pill_w * 0.5, cy - 1.5, pill_w, 3.0),
             1.5,

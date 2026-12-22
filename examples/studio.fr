@@ -158,32 +158,18 @@ impl StylePainter for RefinedPainter {
         );
         // Subtle top-half frosted sheen overlay
         canvas.save();
-        canvas.clip_rect(rect);
+        canvas.clip_rect(Rect::new(rect.x, rect.y, rect.width, 3.5));
         canvas.fill_round_rect(
-            Rect::new(
-                rect.x + 1.0,
-                rect.y + 1.0,
-                rect.width - 2.0,
-                (rect.height * 0.35).min(80.0),
-            ),
+            rect,
             r,
             Paint::linear_gradient(
                 rect.x,
                 rect.y,
-                rect.x,
-                rect.y + 72.0,
-                Color::rgba(1.0, 1.0, 1.0, 0.075),
-                Color::TRANSPARENT,
+                rect.right(),
+                rect.y,
+                p.accent,
+                p.accent_hover,
             ),
-        );
-        // Crisp 1px top specular glass rim highlight
-        canvas.draw_line(
-            rect.x + r,
-            rect.y + 1.2,
-            rect.right() - r,
-            rect.y + 1.2,
-            Color::rgba(0.85, 0.94, 1.0, 0.34),
-            1.2,
         );
         canvas.restore();
         canvas.stroke_round_rect(rect, r, Paint::Solid(p.border), m.border_width);
@@ -295,14 +281,21 @@ impl StylePainter for RefinedPainter {
                 1.0,
             );
         }
-        canvas.draw_line(
-            rect.x + r,
-            rect.y + 1.2,
-            rect.right() - r,
-            rect.y + 1.2,
-            Color::rgba(0.88, 0.95, 1.0, 0.42),
-            1.2,
+        canvas.save();
+        canvas.clip_rect(Rect::new(rect.x, rect.y, rect.width, 3.5));
+        canvas.fill_round_rect(
+            rect,
+            r,
+            Paint::linear_gradient(
+                rect.x,
+                rect.y,
+                rect.right(),
+                rect.y,
+                p.accent,
+                p.accent_hover,
+            ),
         );
+        canvas.restore();
         let bcol = if focused {
             p.border_focus.with_alpha(0.75)
         } else {
@@ -458,9 +451,15 @@ impl StylePainter for RefinedPainter {
         );
         canvas.restore();
 
-        let track_h = 8.0f32;
+        let inset = 8.0f32;
+        let track_h = 7.0f32;
         let track_y = rect.bottom() - 10.0;
-        let track = Rect::new(rect.x, track_y - track_h * 0.5, rect.width, track_h);
+        let track = Rect::new(
+            rect.x + inset,
+            track_y - track_h * 0.5,
+            (rect.width - inset * 2.0).max(8.0),
+            track_h,
+        );
         canvas.fill_round_rect(
             track,
             track_h * 0.5,
@@ -469,7 +468,7 @@ impl StylePainter for RefinedPainter {
         canvas.stroke_round_rect(
             track,
             track_h * 0.5,
-            Paint::Solid(Color::rgba(0.8, 0.9, 1.0, 0.14 * alpha)),
+            Paint::Solid(Color::rgba(0.8, 0.9, 1.0, 0.16 * alpha)),
             1.0,
         );
 
@@ -490,12 +489,12 @@ impl StylePainter for RefinedPainter {
         }
 
         let thumb_x = track.x + track.width * f;
-        let r = 8.0 + state.hover_t * 1.4 + state.active_t * 0.8;
+        let r = 7.2 + state.hover_t * 1.2 + state.active_t * 0.7;
         // Luminous halo + concentric jewel thumb
         canvas.fill_circle(
             thumb_x,
             track_y,
-            r + 5.0,
+            r + 4.5,
             Paint::Solid(p.accent.with_alpha((0.18 + state.hover_t * 0.18) * alpha)),
         );
         canvas.fill_circle(
@@ -507,9 +506,131 @@ impl StylePainter for RefinedPainter {
         canvas.fill_circle(
             thumb_x,
             track_y,
-            r * 0.48,
+            r * 0.46,
             Paint::Solid(p.accent.mul_alpha(alpha)),
         );
+    }
+
+    fn paint_tab(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        label: &str,
+        selected: bool,
+        state: WidgetState,
+        theme: &Theme,
+    ) {
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let alpha = if state.disabled { 0.45 } else { 1.0 };
+        let rad = (rect.height * 0.46).min(12.0);
+        if selected {
+            canvas.fill_round_rect(
+                rect,
+                rad,
+                Paint::linear_gradient(
+                    rect.x,
+                    rect.y,
+                    rect.right(),
+                    rect.bottom(),
+                    p.accent.with_alpha(0.32 * alpha),
+                    p.accent_hover.with_alpha(0.24 * alpha),
+                ),
+            );
+            canvas.stroke_round_rect(
+                rect,
+                rad,
+                Paint::Solid(Color::rgba(0.85, 0.94, 1.0, 0.36 * alpha)),
+                1.0,
+            );
+        } else if state.hover_t > 0.01 {
+            canvas.fill_round_rect(
+                rect,
+                rad,
+                Paint::Solid(p.bg_widget_hover.mul_alpha(state.hover_t * 0.45 * alpha)),
+            );
+        }
+        canvas.save();
+        canvas.set_font_id(m.font_id);
+        canvas.set_text_align(TextAlign::Center);
+        canvas.set_text_baseline(TextBaseline::Middle);
+        let col = if selected {
+            Color::WHITE
+        } else {
+            p.text_muted.lerp(p.text, state.hover_t)
+        }
+        .mul_alpha(alpha);
+        canvas.draw_text(label, rect.center().x, rect.center().y, m.font_size, col);
+        canvas.restore();
+    }
+
+    fn paint_progress(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        frac: f32,
+        label: &str,
+        theme: &Theme,
+    ) {
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let f = frac.clamp(0.0, 1.0);
+        let rad = rect.height * 0.5;
+        canvas.fill_round_rect(rect, rad, Paint::Solid(p.bg_input));
+        let fw = rect.width * f;
+        if fw > 1.0 {
+            let fill_r = Rect::new(rect.x, rect.y, fw, rect.height);
+            canvas.fill_round_rect(
+                fill_r,
+                rad,
+                Paint::linear_gradient(
+                    fill_r.x,
+                    fill_r.y,
+                    fill_r.right(),
+                    fill_r.y,
+                    p.accent,
+                    p.accent_hover,
+                ),
+            );
+            // Subtle top glass specular highlight along filled bar
+            canvas.fill_round_rect(
+                Rect::new(
+                    fill_r.x + 2.0,
+                    fill_r.y + 1.5,
+                    (fill_r.width - 4.0).max(2.0),
+                    rect.height * 0.36,
+                ),
+                rad * 0.5,
+                Paint::Solid(Color::rgba(1.0, 1.0, 1.0, 0.22)),
+            );
+        }
+        canvas.stroke_round_rect(
+            rect,
+            rad,
+            Paint::Solid(Color::rgba(0.80, 0.90, 1.0, 0.20)),
+            1.0,
+        );
+        if !label.is_empty() {
+            canvas.save();
+            canvas.set_font_id(m.font_id);
+            canvas.set_text_align(TextAlign::Center);
+            canvas.set_text_baseline(TextBaseline::Middle);
+            canvas.draw_text(
+                label,
+                rect.center().x,
+                rect.center().y + 0.8,
+                m.font_size - 1.0,
+                Color::rgba(0.0, 0.0, 0.0, 0.42),
+            );
+            canvas.draw_text(
+                label,
+                rect.center().x,
+                rect.center().y,
+                m.font_size - 1.0,
+                Color::WHITE,
+            );
+            canvas.restore();
+        }
     }
 
     fn paint_focus_ring(&self, canvas: &mut Canvas, rect: Rect, radius: f32, theme: &Theme) {
@@ -954,10 +1075,16 @@ impl StylePainter for LuxuryPainter {
         );
         canvas.restore();
 
-        // Engraved gilded groove
+        // Engraved gilded groove (inset by 8px so diamond thumb aligns flush with edges)
+        let inset = 8.0f32;
         let track_h = 5.0f32;
         let track_y = rect.bottom() - 10.0;
-        let track = Rect::new(rect.x, track_y - track_h * 0.5, rect.width, track_h);
+        let track = Rect::new(
+            rect.x + inset,
+            track_y - track_h * 0.5,
+            (rect.width - inset * 2.0).max(8.0),
+            track_h,
+        );
         canvas.fill_rect(track, Paint::Solid(p.bg_input.mul_alpha(alpha)));
         canvas.stroke_rect(track, Paint::Solid(p.accent.with_alpha(0.45 * alpha)), 1.0);
 
@@ -1161,6 +1288,204 @@ impl StylePainter for LuxuryPainter {
         }
     }
 
+    fn paint_toggle(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        label: &str,
+        on_t: f32,
+        state: WidgetState,
+        theme: &Theme,
+    ) {
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let alpha = if state.disabled { 0.45 } else { 1.0 };
+        let t = on_t.clamp(0.0, 1.0);
+        // Architectural rectangular Art Deco gilded switch (no rounded iOS pill)
+        let tw = 40.0f32;
+        let th = 18.0f32;
+        let track = Rect::new(rect.right() - tw, rect.center().y - th * 0.5, tw, th);
+        let fill = p
+            .bg_input
+            .lerp(p.accent_active.mul_alpha(0.55), t)
+            .mul_alpha(alpha);
+        canvas.fill_rect(track, Paint::Solid(fill));
+        canvas.stroke_rect(
+            track,
+            Paint::Solid(
+                p.accent
+                    .lerp(p.accent_hover, t.max(state.hover_t))
+                    .mul_alpha(alpha),
+            ),
+            1.2,
+        );
+        let kw = 14.0f32;
+        let kx = track.x + 2.0 + (tw - kw - 4.0) * t;
+        let knob = Rect::new(kx, track.y + 2.0, kw, th - 4.0);
+        canvas.fill_rect(
+            knob,
+            Paint::linear_gradient(
+                knob.x,
+                knob.y,
+                knob.x,
+                knob.bottom(),
+                p.accent_hover.mul_alpha(alpha),
+                p.accent_active.mul_alpha(alpha),
+            ),
+        );
+        draw_gold_diamond(
+            canvas,
+            knob.center().x,
+            knob.center().y,
+            2.6,
+            Color::hex(0xFFFBEB).mul_alpha(alpha),
+            Color::TRANSPARENT,
+        );
+        canvas.save();
+        canvas.set_font_id(m.font_id);
+        canvas.set_text_align(TextAlign::Left);
+        canvas.set_text_baseline(TextBaseline::Middle);
+        canvas.draw_text(
+            label,
+            rect.x,
+            rect.center().y,
+            m.font_size,
+            p.text.mul_alpha(alpha),
+        );
+        canvas.restore();
+    }
+
+    fn paint_progress(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        frac: f32,
+        label: &str,
+        theme: &Theme,
+    ) {
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let f = frac.clamp(0.0, 1.0);
+        canvas.fill_rect(rect, Paint::Solid(p.bg_input));
+        let fw = (rect.width - 4.0) * f;
+        if fw > 1.0 {
+            let inner = Rect::new(rect.x + 2.0, rect.y + 2.0, fw, (rect.height - 4.0).max(2.0));
+            canvas.fill_rect(
+                inner,
+                Paint::linear_gradient(
+                    inner.x,
+                    inner.y,
+                    inner.x,
+                    inner.bottom(),
+                    p.accent.lerp(Color::hex(0xFFF3C4), 0.14),
+                    p.accent.lerp(Color::BLACK, 0.35),
+                ),
+            );
+        }
+        canvas.stroke_rect(
+            rect,
+            Paint::Solid(Color::hex(0xE8B959).with_alpha(0.75)),
+            1.2,
+        );
+        canvas.stroke_rect(
+            rect.inset(2.0),
+            Paint::Solid(Color::hex(0xFDE68A).with_alpha(0.24)),
+            0.7,
+        );
+        if !label.is_empty() {
+            canvas.save();
+            canvas.set_font_id(m.font_id);
+            canvas.set_text_align(TextAlign::Center);
+            canvas.set_text_baseline(TextBaseline::Middle);
+            canvas.draw_text(
+                label,
+                rect.center().x,
+                rect.center().y + 0.8,
+                m.font_size - 1.0,
+                Color::rgba(0.0, 0.0, 0.0, 0.65),
+            );
+            canvas.draw_text(
+                label,
+                rect.center().x,
+                rect.center().y,
+                m.font_size - 1.0,
+                Color::hex(0xFDF6E3),
+            );
+            canvas.restore();
+        }
+    }
+
+    fn paint_tab(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        label: &str,
+        selected: bool,
+        state: WidgetState,
+        theme: &Theme,
+    ) {
+        let p = &theme.palette;
+        let m = &theme.metrics;
+        let alpha = if state.disabled { 0.45 } else { 1.0 };
+        if selected {
+            canvas.fill_rect(
+                rect,
+                Paint::linear_gradient(
+                    rect.x,
+                    rect.y,
+                    rect.x,
+                    rect.bottom(),
+                    p.accent.with_alpha(0.30 * alpha),
+                    p.accent_active.with_alpha(0.18 * alpha),
+                ),
+            );
+            canvas.stroke_rect(
+                rect,
+                Paint::Solid(p.accent_hover.with_alpha(0.75 * alpha)),
+                1.0,
+            );
+        } else if state.hover_t > 0.01 {
+            canvas.fill_rect(
+                rect,
+                Paint::Solid(p.accent.with_alpha(state.hover_t * 0.14 * alpha)),
+            );
+        }
+        canvas.save();
+        canvas.set_font_id(m.font_id);
+        canvas.set_text_align(TextAlign::Center);
+        canvas.set_text_baseline(TextBaseline::Middle);
+        let col = if selected {
+            p.accent_hover
+        } else {
+            p.text_muted.lerp(p.text, state.hover_t)
+        }
+        .mul_alpha(alpha);
+        canvas.draw_text(label, rect.center().x, rect.center().y, m.font_size, col);
+        canvas.restore();
+    }
+
+    fn paint_scrollbar(
+        &self,
+        canvas: &mut Canvas,
+        _track: Rect,
+        thumb: Rect,
+        state: WidgetState,
+        theme: &Theme,
+    ) {
+        let p = &theme.palette;
+        let hi = (state.hover_t * 0.6 + state.active_t * 0.8).clamp(0.0, 1.0);
+        let col = p.accent.with_alpha(0.45).lerp(p.accent_hover, hi);
+        canvas.fill_rect(
+            Rect::new(
+                thumb.x + 1.0,
+                thumb.y,
+                (thumb.width - 2.0).max(3.0),
+                thumb.height,
+            ),
+            Paint::Solid(col),
+        );
+    }
+
     fn paint_focus_ring(&self, canvas: &mut Canvas, rect: Rect, _radius: f32, theme: &Theme) {
         let p = &theme.palette;
         let outer = rect.inset(-2.5);
@@ -1321,9 +1646,9 @@ fn build_studio_ui(
             }
         });
 
-        // Top toolbar
+        // Top toolbar (height = 14 + 30 + 14 = 58 for exact vertical centering)
         let pad = 16.0f32;
-        let top_rect = Rect::new(pad, pad, w - pad * 2.0, 54.0);
+        let top_rect = Rect::new(pad, pad, w - pad * 2.0, 58.0);
         ui.panel("toolbar", top_rect, None, |ui| {
             ui.row_spaced(10.0, |ui| {
                 ui.heading("FERO IMUI STUDIO");
@@ -1499,7 +1824,12 @@ fn build_studio_ui(
                 let hero_label = st.hero_name.clone();
                 let accent = ui.theme().palette.accent;
                 let border = ui.theme().palette.border;
-                let bg_in = ui.theme().palette.bg_input;
+                let bg_in = if style_idx == 1 {
+                    Color::hex(0xF1F5F9)
+                } else {
+                    ui.theme().palette.bg_input
+                };
+                let label_col = ui.theme().palette.text;
                 let hp = st.hp;
                 let xp = st.xp;
                 let rot_speed = st.rot_speed;
@@ -1591,7 +1921,7 @@ fn build_studio_ui(
                                 r.x + 14.0,
                                 r.y + 12.0,
                                 14.0,
-                                Color::WHITE.with_alpha(0.9),
+                                label_col.with_alpha(0.92),
                             );
                         });
                     },
