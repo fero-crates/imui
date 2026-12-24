@@ -246,7 +246,7 @@ impl<'a> Ui<'a> {
     }
 
     /// Draws non-interactive background or overlay content directly onto the underlying
-    /// [`canvas::Canvas`] across the full viewport without advancing layout or capturing pointer
+    /// `canvas::Canvas` across the full viewport without advancing layout or capturing pointer
     /// input.
     pub fn paint_background<F>(&mut self, draw: F)
     where
@@ -260,7 +260,7 @@ impl<'a> Ui<'a> {
     }
 
     /// Allocates an interactive region of `(width, height)` and exposes the underlying
-    /// [`canvas::Canvas`] directly (clipped to the exact solved bounds) so you can embed charts
+    /// `canvas::Canvas` directly (clipped to the exact solved bounds) so you can embed charts
     /// (`canvas::chart::*`), minimaps, or custom game widgets that borrow local frame state.
     pub fn custom<F>(&mut self, id: &str, width: f32, height: f32, draw: F) -> Response
     where
@@ -1224,7 +1224,7 @@ impl<'a> Ui<'a> {
     }
 
     /// Attaches a floating hover tooltip to `resp` (rendered on top of all panels in the overlay
-    /// layer, inheriting the active scoped [`Theme`]).
+    /// layer, inheriting the active scoped [`crate::Theme`]).
     pub fn tooltip(&mut self, resp: &Response, text: &str) {
         if resp.hovered && !text.is_empty() {
             let pos = Vec2::new(self.input.mouse_pos.x + 14.0, self.input.mouse_pos.y + 18.0);

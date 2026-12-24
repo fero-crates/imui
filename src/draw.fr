@@ -1,5 +1,5 @@
 //! Lightweight deferred paint queue and top-layer overlay queue executed during Phase 3
-//! (Backfill & Paint) using exact screen-space [`Rect`]s solved by [`layout::LayoutTree`].
+//! (Backfill & Paint) using exact screen-space [`Rect`]s solved by `layout::LayoutTree`.
 
 use canvas::{Canvas, Rect};
 use layout::NodeId;

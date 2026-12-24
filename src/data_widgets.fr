@@ -1,5 +1,5 @@
 //! Virtual scrolling large lists, data tables, and interactive draggable splitters backed by
-//! [`layout::LayoutTree`].
+//! `layout::LayoutTree`.
 
 use canvas::{Paint, Rect, TextAlign, TextBaseline};
 use layout::{

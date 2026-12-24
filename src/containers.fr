@@ -1,5 +1,5 @@
 //! Layout containers, docked panels, Z-ordered floating windows, modals, scroll areas, and
-//! collapsible sections powered by [`layout`].
+//! collapsible sections powered by `layout`.
 
 use canvas::{Color, Paint, Path, Rect, StrokeStyle, TextAlign, TextBaseline};
 use layout::{

@@ -76,7 +76,7 @@ where
     }
 }
 
-/// Generic metadata attached to each [`layout::NodeId`] in the per-frame [`layout::LayoutTree`].
+/// Generic metadata attached to each `layout::NodeId` in the per-frame `layout::LayoutTree`.
 pub(crate) struct NodeMeta {
     /// Optional widget ID whose solved screen-space [`Rect`] is backfilled into `Memory` for
     /// next-frame synchronous hit-testing.
@@ -130,7 +130,7 @@ impl NodeMeta {
     }
 }
 
-/// Clipping entry resolved after [`layout::LayoutTree::compute_layout`] runs.
+/// Clipping entry resolved after `layout::LayoutTree::compute_layout` runs.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ClipEntry {
     pub(crate) parent: Option<usize>,
@@ -145,7 +145,7 @@ pub(crate) struct ClipEntry {
 pub(crate) enum ClipKind {
     /// Fixed screen-space rectangle (such as the viewport).
     Fixed(Rect),
-    /// Dynamic rectangle resolved from a solved [`layout::NodeId`].
+    /// Dynamic rectangle resolved from a solved `layout::NodeId`.
     Node(NodeId),
     /// Vertical scroll-area visual clip inheriting parent horizontal clip with optional vertical
     /// bleed at the top/bottom scroll bounds.

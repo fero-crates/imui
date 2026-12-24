@@ -125,8 +125,8 @@ impl Default for Response {
 // ---------------------------------------------------------------------------
 
 /// Top-level immediate-mode UI context holding persistent cross-frame state, reusable per-frame
-/// [`layout::LayoutTree`], active [`Theme`], pluggable [`StylePainter`], [`InputState`], and
-/// output [`canvas::Canvas`].
+/// `layout::LayoutTree`, active [`Theme`], pluggable [`StylePainter`], [`InputState`], and
+/// output `canvas::Canvas`.
 ///
 /// Typical game loop integration:
 /// 1. Forward input events into `ctx.input_mut()` (or `ctx.input_mut().handle_window_event(&ev)`).
@@ -215,7 +215,7 @@ impl Context {
         &mut self.input
     }
 
-    /// Returns a reference to the underlying [`canvas::Canvas`] recorded during the last frame.
+    /// Returns a reference to the underlying `canvas::Canvas` recorded during the last frame.
     #[inline]
     pub fn canvas(&self) -> &Canvas {
         &self.canvas
@@ -327,7 +327,7 @@ impl Context {
     }
 
     /// Runs a complete immediate-mode UI frame for a logical viewport of `width × height` pixels
-    /// and returns the populated [`canvas::Canvas`] ready for GPU or CPU rendering.
+    /// and returns the populated `canvas::Canvas` ready for GPU or CPU rendering.
     pub fn run<F>(&mut self, width: f32, height: f32, dt: f32, build: F) -> &Canvas
     where
         F: FnOnce(&mut Ui<'_>),

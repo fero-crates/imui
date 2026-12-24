@@ -1,6 +1,6 @@
 //! Modern, deeply customizable immediate-mode UI library for Fero games and tools — powered by
-//! [`layout`] (CSS Flexbox, Grid, and Block in a single-frame build → solve → paint pipeline) and
-//! [`canvas`], with cross-frame memory, smooth animations, and a pluggable [`StylePainter`] trait.
+//! `layout` (CSS Flexbox, Grid, and Block in a single-frame build → solve → paint pipeline) and
+//! `canvas`, with cross-frame memory, smooth animations, and a pluggable [`StylePainter`] trait.
 //!
 //! # Three-Tier Customization
 //! 1. **Declarative [`Theme`] Tokens**: Customize [`Palette`] and [`Metrics`], switch built-in
