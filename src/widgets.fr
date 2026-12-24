@@ -1,0 +1,1257 @@
+//! Built-in display widgets, interactive controls, overlays, and custom canvas escape hatches.
+
+use canvas::{Canvas, Color, ImageId, Paint, Rect, TextAlign, TextBaseline};
+use layout::{Size as LayoutSize, Style as LayoutStyle, auto, pct};
+use math::Vec2;
+
+use crate::{
+    context::Response,
+    input::{CursorIcon, Key},
+    layout_bridge::{Direction, NodeMeta, wrap_text_lines},
+    painter::StylePainter,
+    theme::ButtonKind,
+    ui::Ui,
+};
+
+impl<'a> Ui<'a> {
+    // -----------------------------------------------------------------------
+    // Display Widgets & Custom Canvas Escape Hatches
+    // -----------------------------------------------------------------------
+
+    /// Draws a prominent section heading.
+    pub fn heading(&mut self, text: &str) -> Response {
+        let sz = self.theme().metrics.heading_size;
+        let col = self.theme().palette.text;
+        self.draw_label_inner(text, sz, col)
+    }
+
+    /// Draws a standard body text label.
+    pub fn label(&mut self, text: &str) -> Response {
+        let sz = self.theme().metrics.font_size;
+        let col = self.theme().palette.text;
+        self.draw_label_inner(text, sz, col)
+    }
+
+    /// Draws a muted secondary text label.
+    pub fn muted(&mut self, text: &str) -> Response {
+        let sz = self.theme().metrics.font_size - 0.5;
+        let col = self.theme().palette.text_muted;
+        self.draw_label_inner(text, sz, col)
+    }
+
+    /// Draws a text label in an explicit `color`.
+    pub fn label_colored(&mut self, text: &str, color: Color) -> Response {
+        let sz = self.theme().metrics.font_size;
+        self.draw_label_inner(text, sz, color)
+    }
+
+    /// Draws multi-line text automatically wrapped to fit the remaining available width
+    /// (supporting both word-boundary wrapping for Latin scripts and character wrapping for CJK).
+    pub fn label_wrapped(&mut self, text: &str) -> Response {
+        let seq = self.next_auto_seq();
+        let id = self.current_id().child("wlbl").index(seq).child(text);
+        let theme = self.theme_rc();
+        let sz = theme.metrics.font_size;
+        let font_id = theme.metrics.font_id;
+        let line_h = (sz * 1.42).max(18.0);
+        let max_w = self.available_rect().width.max(24.0);
+        let lines = wrap_text_lines(text, max_w, |s| self.measurer.width(s, sz, font_id));
+        let est_h = (lines.len() as f32) * line_h;
+
+        let style = self.apply_next_item_style(LayoutStyle {
+            size: LayoutSize::new(pct(1.0), auto()),
+            flex_shrink: 0.0,
+            ..LayoutStyle::default()
+        });
+        let measure_text_owned = text.to_string();
+        let node = self.layout_tree.leaf_with(
+            style,
+            NodeMeta::widget(id).with_measure(move |known, avail, measure_w| {
+                let mw = known
+                    .width
+                    .or_else(|| avail.width.into_option())
+                    .unwrap_or(240.0)
+                    .max(24.0);
+                let wrapped =
+                    wrap_text_lines(&measure_text_owned, mw, |s| measure_w(s, sz, font_id));
+                LayoutSize::new(mw, (wrapped.len() as f32) * line_h)
+            }),
+        );
+        let len = self.layout_stack.len();
+        let scroll_dy = self.layout_stack[len - 1].scroll_delta_y;
+        let fallback = self.layout_stack[len - 1].advance_fallback(max_w, est_h);
+        let rect = match self.memory.prev_rects.get(&id.0).copied() {
+            Some(mut prev) => {
+                prev.y -= scroll_dy;
+                prev
+            }
+            None => fallback,
+        };
+
+        let text_owned = text.to_string();
+        let color = theme.palette.text;
+        self.paint_node(node, move |ctx, r| {
+            let mw = r.width.max(24.0);
+            let wrapped = wrap_text_lines(&text_owned, mw, |s| ctx.measure_text(s, sz, font_id));
+            ctx.canvas.save();
+            ctx.canvas.set_font_id(font_id);
+            ctx.canvas.set_text_align(TextAlign::Left);
+            ctx.canvas.set_text_baseline(TextBaseline::Middle);
+            for (i, line) in wrapped.iter().enumerate() {
+                let cy = r.y + (i as f32) * line_h + line_h * 0.5;
+                ctx.canvas.draw_text(line, r.x, cy, sz, color);
+            }
+            ctx.canvas.restore();
+        });
+        Response {
+            id,
+            rect,
+            hovered: self.is_hovered_rect(rect),
+            ..Response::default()
+        }
+    }
+
+    fn draw_label_inner(&mut self, text: &str, size: f32, color: Color) -> Response {
+        let seq = self.next_auto_seq();
+        let id = self.current_id().child("lbl").index(seq).child(text);
+        let font_id = self.theme().metrics.font_id;
+        let w = self.measure_text_width(text, size) + 2.0;
+        let h = match self.cur_layout().dir {
+            Direction::Vertical => (size * 1.4).max(18.0),
+            Direction::Horizontal => self.theme().metrics.row_height.max(size * 1.4),
+        };
+        let fallback_w = match self.cur_layout().dir {
+            Direction::Vertical => w.min(self.available_rect().width),
+            Direction::Horizontal => w,
+        };
+        let style = self.intrinsic_leaf_style(w, h);
+        let (node, rect) = self.alloc_leaf_widget(Some(id), style, fallback_w, h);
+        let text_owned = text.to_string();
+        self.paint_node(node, move |ctx, r| {
+            ctx.canvas.save();
+            ctx.canvas.set_font_id(font_id);
+            ctx.canvas.set_text_align(TextAlign::Left);
+            ctx.canvas.set_text_baseline(TextBaseline::Middle);
+            ctx.canvas
+                .draw_text(&text_owned, r.x, r.center().y, size, color);
+            ctx.canvas.restore();
+        });
+        Response {
+            id,
+            rect,
+            hovered: self.is_hovered_rect(rect),
+            ..Response::default()
+        }
+    }
+
+    /// Draws a glowing status pill badge (e.g. `"120 FPS"`, `"EPIC"`, `"LIVE"`).
+    pub fn badge(&mut self, text: &str, color: Color) -> Response {
+        let seq = self.next_auto_seq();
+        let id = self.current_id().child("badge").index(seq).child(text);
+        let theme = self.theme_rc();
+        let sz = theme.metrics.font_size - 1.0;
+        let w = self.measure_text_width(text, sz) + 18.0;
+        let pill_h = 22.0f32;
+        let alloc_h = match self.cur_layout().dir {
+            Direction::Vertical => pill_h,
+            Direction::Horizontal => theme.metrics.row_height.max(pill_h),
+        };
+        let style = self.intrinsic_leaf_style(w, alloc_h);
+        let (node, outer) = self.alloc_leaf_widget(Some(id), style, w, alloc_h);
+        let text_owned = text.to_string();
+        let font_id = theme.metrics.font_id;
+        self.paint_node(node, move |ctx, r| {
+            let ph = 22.0f32.min(r.height.max(22.0));
+            let pill = Rect::new(r.x, r.center().y - ph * 0.5, r.width, ph);
+            let rad = ph * 0.5;
+            ctx.canvas
+                .fill_round_rect(pill, rad, Paint::Solid(color.with_alpha(0.18)));
+            ctx.canvas
+                .stroke_round_rect(pill, rad, Paint::Solid(color.with_alpha(0.75)), 1.1);
+            ctx.canvas.save();
+            ctx.canvas.set_font_id(font_id);
+            ctx.canvas.set_text_align(TextAlign::Center);
+            ctx.canvas.set_text_baseline(TextBaseline::Middle);
+            ctx.canvas
+                .draw_text(&text_owned, pill.center().x, pill.center().y, sz, color);
+            ctx.canvas.restore();
+        });
+        let rect = Rect::new(
+            outer.x,
+            outer.center().y - pill_h * 0.5,
+            outer.width,
+            pill_h,
+        );
+        Response {
+            id,
+            rect,
+            hovered: self.is_hovered_rect(rect),
+            ..Response::default()
+        }
+    }
+
+    /// Draws a horizontal gradient progress bar (`fraction` in `0.0..=1.0`) with an optional
+    /// centered `label`.
+    pub fn progress_bar(&mut self, fraction: f32, label: &str) -> Response {
+        let seq = self.next_auto_seq();
+        let id = self.current_id().child("prog").index(seq).child(label);
+        let avail = self.available_rect();
+        let theme = self.theme_rc();
+        let style = self.full_width_leaf_style(20.0);
+        let (node, rect) = self.alloc_leaf_widget(Some(id), style, avail.width, 20.0);
+        let label_owned = label.to_string();
+        self.paint_node(node, move |ctx, r| {
+            ctx.painter
+                .paint_progress(ctx.canvas, r, fraction, &label_owned, &theme);
+        });
+        Response {
+            id,
+            rect,
+            hovered: self.is_hovered_rect(rect),
+            ..Response::default()
+        }
+    }
+
+    /// Draws an uploaded `canvas::ImageId` sprite with optional rounded corners.
+    pub fn image(
+        &mut self,
+        image: ImageId,
+        width: f32,
+        height: f32,
+        corner_radius: f32,
+    ) -> Response {
+        let seq = self.next_auto_seq();
+        let id = self
+            .current_id()
+            .child("img")
+            .index(seq)
+            .index(image.0 as usize);
+        let style = self.intrinsic_leaf_style(width, height);
+        let (node, rect) = self.alloc_leaf_widget(Some(id), style, width, height);
+        self.paint_node(node, move |ctx, r| {
+            ctx.canvas.draw_image_ex(
+                image,
+                r,
+                Rect::new(0.0, 0.0, 1.0, 1.0),
+                Color::WHITE,
+                corner_radius,
+            );
+        });
+        Response {
+            id,
+            rect,
+            hovered: self.is_hovered_rect(rect),
+            ..Response::default()
+        }
+    }
+
+    /// Draws non-interactive background or overlay content directly onto the underlying
+    /// [`canvas::Canvas`] across the full viewport without advancing layout or capturing pointer
+    /// input.
+    pub fn paint_background<F>(&mut self, draw: F)
+    where
+        F: FnOnce(&mut Canvas, Rect),
+    {
+        if self.has_pending_draws() {
+            self.solve_and_paint_all_layers();
+        }
+        let full = Rect::new(0.0, 0.0, self.viewport.x, self.viewport.y);
+        draw(self.canvas, full);
+    }
+
+    /// Allocates an interactive region of `(width, height)` and exposes the underlying
+    /// [`canvas::Canvas`] directly (clipped to the exact solved bounds) so you can embed charts
+    /// (`canvas::chart::*`), minimaps, or custom game widgets that borrow local frame state.
+    pub fn custom<F>(&mut self, id: &str, width: f32, height: f32, draw: F) -> Response
+    where
+        F: FnOnce(&mut Canvas, Rect, Response),
+    {
+        let cid = self.current_id().child("custom").child(id);
+        let style = self.intrinsic_leaf_style(width, height);
+        let (node, _) = self.alloc_leaf_widget(Some(cid), style, width, height);
+
+        let clip_rects = self.solve_and_paint_current_layer();
+        let rect = self
+            .abs_rects
+            .get(node.index())
+            .copied()
+            .unwrap_or_else(|| Rect::new(0.0, 0.0, width, height));
+        let (resp, _) = self.interact_rect(cid, rect, CursorIcon::Default);
+        let parent_clip = clip_rects
+            .get(self.cur_layout().clip_id)
+            .copied()
+            .unwrap_or(self.cur_layout().clip);
+        let clip = parent_clip.intersect(rect);
+        if clip.width > 0.0 && clip.height > 0.0 {
+            self.canvas.save();
+            self.canvas.clip_rect(clip);
+            draw(self.canvas, rect, resp);
+            self.canvas.restore();
+        }
+        resp
+    }
+
+    /// Allocates an interactive custom widget styled with any [`LayoutStyle`] (Flexbox, CSS Grid,
+    /// or Block) whose `paint` closure runs during the deferred paint phase with the exact solved
+    /// [`Rect`] and active [`StylePainter`] — requiring zero layout barrier flushes.
+    pub fn custom_deferred<F>(&mut self, id: &str, style: LayoutStyle, paint: F) -> Response
+    where
+        F: FnOnce(&mut Canvas, &dyn StylePainter, Rect, Response) + 'static,
+    {
+        let cid = self.current_id().child("custom_def").child(id);
+        let avail = self.available_rect();
+        let fw = style
+            .size
+            .width
+            .maybe_resolve(Some(avail.width))
+            .unwrap_or(48.0);
+        let fh = style
+            .size
+            .height
+            .maybe_resolve(Some(avail.height))
+            .unwrap_or(28.0);
+        let (node, rect) = self.alloc_leaf_widget(Some(cid), style, fw, fh);
+        let (resp, _) = self.interact_rect(cid, rect, CursorIcon::Default);
+        self.paint_node(node, move |ctx, r| {
+            let mut resolved_resp = resp;
+            resolved_resp.rect = r;
+            paint(ctx.canvas, ctx.painter, r, resolved_resp);
+        });
+        resp
+    }
+
+    /// Allocates a custom interactive widget with both a dynamic intrinsic `measure` callback
+    /// (invoked by `layout` during Phase 2 with the available width/height) and a deferred `paint`
+    /// callback (invoked during Phase 3 with the exact solved [`Rect`]).
+    pub fn custom_measured<M, P>(
+        &mut self,
+        id: &str,
+        style: LayoutStyle,
+        mut measure: M,
+        paint: P,
+    ) -> Response
+    where
+        M: FnMut(Option<f32>, Option<f32>) -> Vec2 + 'static,
+        P: FnOnce(&mut Canvas, &dyn StylePainter, Rect, Response) + 'static,
+    {
+        let cid = self.current_id().child("custom_meas").child(id);
+        let style = self.apply_next_item_style(style);
+        let avail = self.available_rect();
+        let fw = style
+            .size
+            .width
+            .maybe_resolve(Some(avail.width))
+            .unwrap_or(48.0);
+        let fh = style
+            .size
+            .height
+            .maybe_resolve(Some(avail.height))
+            .unwrap_or(28.0);
+        let meta = NodeMeta::widget(cid).with_measure(move |known, avail_sp, _| {
+            let w_hint = known.width.or_else(|| avail_sp.width.into_option());
+            let h_hint = known.height.or_else(|| avail_sp.height.into_option());
+            let sz = measure(w_hint, h_hint);
+            LayoutSize::new(sz.x.max(0.0), sz.y.max(0.0))
+        });
+        let node = self.layout_tree.leaf_with(style, meta);
+        let len = self.layout_stack.len();
+        let scroll_dy = self.layout_stack[len - 1].scroll_delta_y;
+        let fallback = self.layout_stack[len - 1].advance_fallback(fw, fh);
+        let rect = match self.memory.prev_rects.get(&cid.0).copied() {
+            Some(mut prev) => {
+                prev.y -= scroll_dy;
+                prev
+            }
+            None => fallback,
+        };
+        let (resp, _) = self.interact_rect(cid, rect, CursorIcon::Default);
+        self.paint_node(node, move |ctx, r| {
+            let mut resolved_resp = resp;
+            resolved_resp.rect = r;
+            paint(ctx.canvas, ctx.painter, r, resolved_resp);
+        });
+        resp
+    }
+
+    // -----------------------------------------------------------------------
+    // Interactive Widgets
+    // -----------------------------------------------------------------------
+
+    /// Standard surface button.
+    pub fn button(&mut self, label: &str) -> Response {
+        self.button_styled(label, ButtonKind::Default, None)
+    }
+
+    /// High-emphasis accent button.
+    pub fn primary_button(&mut self, label: &str) -> Response {
+        self.button_styled(label, ButtonKind::Primary, None)
+    }
+
+    /// Subtle transparent ghost button.
+    pub fn ghost_button(&mut self, label: &str) -> Response {
+        self.button_styled(label, ButtonKind::Ghost, None)
+    }
+
+    /// Destructive red danger button.
+    pub fn danger_button(&mut self, label: &str) -> Response {
+        self.button_styled(label, ButtonKind::Danger, None)
+    }
+
+    /// Button with explicit [`ButtonKind`] and optional fixed width (`None` auto-sizes to text
+    /// in horizontal layouts or enforces a minimum button width in vertical layouts).
+    pub fn button_styled(&mut self, label: &str, kind: ButtonKind, width: Option<f32>) -> Response {
+        let bid = self.current_id().child("btn").child(label);
+        let theme = self.theme_rc();
+        let auto_w = self.measure_text_width(label, theme.metrics.font_size) + 32.0;
+        let w = match width {
+            Some(fixed) => fixed,
+            None => match self.cur_layout().dir {
+                Direction::Horizontal => auto_w,
+                Direction::Vertical => auto_w.max(96.0).min(self.available_rect().width),
+            },
+        };
+        let h = theme.metrics.row_height;
+        let style = self.intrinsic_leaf_style(w, h);
+        let (node, rect) = self.alloc_leaf_widget(Some(bid), style, w, h);
+        let (mut resp, st) = self.interact_rect(bid, rect, CursorIcon::Pointer);
+        if !st.disabled {
+            self.register_focusable(bid);
+            if resp.focused
+                && (self.input.key_pressed(Key::Enter) || self.input.key_pressed(Key::Space))
+            {
+                resp.clicked = true;
+            }
+        }
+        let focus_ring = self.record_focus_ring(rect, st.focused);
+        let label_owned = label.to_string();
+        self.paint_node(node, move |ctx, r| {
+            ctx.painter
+                .paint_button(ctx.canvas, r, &label_owned, kind, st, &theme);
+            if focus_ring {
+                ctx.painter
+                    .paint_focus_ring(ctx.canvas, r, theme.metrics.corner_radius, &theme);
+            }
+        });
+        resp
+    }
+
+    /// Interactive checkbox toggling `checked`.
+    pub fn checkbox(&mut self, label: &str, checked: &mut bool) -> Response {
+        let cid = self.current_id().child("chk").child(label);
+        let theme = self.theme_rc();
+        let w = 28.0 + self.measure_text_width(label, theme.metrics.font_size);
+        let alloc_w = match self.cur_layout().dir {
+            Direction::Vertical => w.min(self.available_rect().width),
+            Direction::Horizontal => w,
+        };
+        let h = theme.metrics.row_height - 2.0;
+        let style = self.intrinsic_leaf_style(w, h);
+        let (node, rect) = self.alloc_leaf_widget(Some(cid), style, alloc_w, h);
+        let (mut resp, st) = self.interact_rect(cid, rect, CursorIcon::Pointer);
+        if !st.disabled {
+            self.register_focusable(cid);
+            if resp.focused
+                && (self.input.key_pressed(Key::Enter) || self.input.key_pressed(Key::Space))
+            {
+                resp.clicked = true;
+            }
+        }
+        if resp.clicked {
+            *checked = !*checked;
+            resp.changed = true;
+        }
+        let focus_ring = self.record_focus_ring(rect, st.focused);
+        let label_owned = label.to_string();
+        let is_checked = *checked;
+        self.paint_node(node, move |ctx, r| {
+            ctx.painter
+                .paint_checkbox(ctx.canvas, r, &label_owned, is_checked, st, &theme);
+            if focus_ring {
+                ctx.painter.paint_focus_ring(
+                    ctx.canvas,
+                    r,
+                    theme.metrics.corner_radius * 0.7,
+                    &theme,
+                );
+            }
+        });
+        resp
+    }
+
+    /// Modern animated pill toggle switch toggling `on`.
+    pub fn toggle(&mut self, label: &str, on: &mut bool) -> Response {
+        let tid = self.current_id().child("tog").child(label);
+        let theme = self.theme_rc();
+        let h = theme.metrics.row_height - 2.0;
+        let (style, fallback_w) = match self.cur_layout().dir {
+            Direction::Vertical => (self.full_width_leaf_style(h), self.available_rect().width),
+            Direction::Horizontal => {
+                let w = 50.0 + self.measure_text_width(label, theme.metrics.font_size);
+                (self.intrinsic_leaf_style(w, h), w)
+            }
+        };
+        let (node, rect) = self.alloc_leaf_widget(Some(tid), style, fallback_w, h);
+        let (mut resp, st) = self.interact_rect(tid, rect, CursorIcon::Pointer);
+        if !st.disabled {
+            self.register_focusable(tid);
+            if resp.focused
+                && (self.input.key_pressed(Key::Enter) || self.input.key_pressed(Key::Space))
+            {
+                resp.clicked = true;
+            }
+        }
+        if resp.clicked {
+            *on = !*on;
+            resp.changed = true;
+        }
+        let target = if *on { 1.0 } else { 0.0 };
+        let on_t =
+            self.memory
+                .animate(tid.child("anim").0, target, 18.0 * theme.metrics.anim_speed);
+        let focus_ring = self.record_focus_ring(rect, st.focused);
+        let label_owned = label.to_string();
+        self.paint_node(node, move |ctx, r| {
+            ctx.painter
+                .paint_toggle(ctx.canvas, r, &label_owned, on_t, st, &theme);
+            if focus_ring {
+                ctx.painter
+                    .paint_focus_ring(ctx.canvas, r, theme.metrics.corner_radius, &theme);
+            }
+        });
+        resp
+    }
+
+    /// Radio option button returning `clicked = true` when selected by the user.
+    pub fn radio(&mut self, label: &str, selected: bool) -> Response {
+        let rid = self.current_id().child("rad").child(label);
+        let theme = self.theme_rc();
+        let w = 28.0 + self.measure_text_width(label, theme.metrics.font_size);
+        let h = theme.metrics.row_height - 2.0;
+        let style = self.intrinsic_leaf_style(w, h);
+        let (node, rect) = self.alloc_leaf_widget(Some(rid), style, w, h);
+        let (mut resp, st) = self.interact_rect(rid, rect, CursorIcon::Pointer);
+        if !st.disabled {
+            self.register_focusable(rid);
+            if resp.focused
+                && (self.input.key_pressed(Key::Enter) || self.input.key_pressed(Key::Space))
+            {
+                resp.clicked = true;
+            }
+        }
+        let focus_ring = self.record_focus_ring(rect, st.focused);
+        let label_owned = label.to_string();
+        self.paint_node(node, move |ctx, r| {
+            let p = &theme.palette;
+            let alpha = if st.disabled { 0.45 } else { 1.0 };
+            let rad = 8.0f32;
+            let cx = r.x + rad + 1.0;
+            let cy = r.center().y;
+            ctx.canvas.fill_circle(
+                cx,
+                cy,
+                rad,
+                Paint::Solid(
+                    p.bg_input
+                        .lerp(p.bg_widget_hover, st.hover_t * 0.5)
+                        .mul_alpha(alpha),
+                ),
+            );
+            ctx.canvas.stroke_circle(
+                cx,
+                cy,
+                rad,
+                Paint::Solid(if selected { p.accent } else { p.border }.mul_alpha(alpha)),
+                1.4,
+            );
+            if selected {
+                ctx.canvas
+                    .fill_circle(cx, cy, rad * 0.5, Paint::Solid(p.accent.mul_alpha(alpha)));
+            }
+            ctx.canvas.save();
+            ctx.canvas.set_font_id(theme.metrics.font_id);
+            ctx.canvas.set_text_align(TextAlign::Left);
+            ctx.canvas.set_text_baseline(TextBaseline::Middle);
+            ctx.canvas.draw_text(
+                &label_owned,
+                cx + rad + 9.0,
+                cy,
+                theme.metrics.font_size,
+                p.text.mul_alpha(alpha),
+            );
+            ctx.canvas.restore();
+            if focus_ring {
+                ctx.painter.paint_focus_ring(
+                    ctx.canvas,
+                    r,
+                    theme.metrics.corner_radius * 0.7,
+                    &theme,
+                );
+            }
+        });
+        resp
+    }
+
+    /// Selectable full-row list item (ideal for inventories, logs, and tree lists).
+    pub fn selectable(&mut self, label: &str, selected: bool) -> Response {
+        let sid = self.current_id().child("sel").child(label);
+        let theme = self.theme_rc();
+        let avail = self.available_rect();
+        let h = theme.metrics.row_height - 2.0;
+        let style = self.full_width_leaf_style(h);
+        let (node, rect) = self.alloc_leaf_widget(Some(sid), style, avail.width, h);
+        let (mut resp, st) = self.interact_rect(sid, rect, CursorIcon::Pointer);
+        if !st.disabled {
+            self.register_focusable(sid);
+            if !self.memory.prev_modal_active || self.in_modal {
+                self.memory.selectable_ids.push((self.current_id(), sid));
+            }
+            if resp.clicked {
+                self.memory.focused = Some(sid);
+            }
+            if self.memory.selectable_arrow_activated == Some(sid)
+                || (resp.focused
+                    && (self.input.key_pressed(Key::Enter) || self.input.key_pressed(Key::Space)))
+            {
+                resp.clicked = true;
+            }
+        }
+        let focus_ring = self.record_focus_ring(rect, st.focused);
+        let label_owned = label.to_string();
+        self.paint_node(node, move |ctx, r| {
+            let p = &theme.palette;
+            let alpha = if st.disabled { 0.45 } else { 1.0 };
+            let bg = if selected {
+                p.accent.with_alpha(0.24)
+            } else {
+                Color::TRANSPARENT.lerp(p.bg_widget_hover.mul_alpha(0.65), st.hover_t)
+            }
+            .mul_alpha(alpha);
+            if bg.a > 0.005 {
+                ctx.canvas
+                    .fill_round_rect(r, theme.metrics.corner_radius, Paint::Solid(bg));
+            }
+            if selected {
+                ctx.canvas.fill_round_rect(
+                    Rect::new(r.x + 2.0, r.y + 4.0, 3.0, r.height - 8.0),
+                    1.5,
+                    Paint::Solid(p.accent.mul_alpha(alpha)),
+                );
+            }
+            ctx.canvas.save();
+            ctx.canvas.set_font_id(theme.metrics.font_id);
+            ctx.canvas.set_text_align(TextAlign::Left);
+            ctx.canvas.set_text_baseline(TextBaseline::Middle);
+            let col = if selected { p.accent } else { p.text }.mul_alpha(alpha);
+            ctx.canvas.draw_text(
+                &label_owned,
+                r.x + 12.0,
+                r.center().y,
+                theme.metrics.font_size,
+                col,
+            );
+            ctx.canvas.restore();
+            if focus_ring {
+                ctx.painter
+                    .paint_focus_ring(ctx.canvas, r, theme.metrics.corner_radius, &theme);
+            }
+        });
+        resp
+    }
+
+    /// Horizontal segmented tab bar updating `active` index on click or keyboard `ArrowLeft` /
+    /// `ArrowRight` when focused via `Tab`.
+    pub fn tabs(&mut self, id: &str, labels: &[&str], active: &mut usize) -> Response {
+        let tid = self.current_id().child("tabs").child(id);
+        let theme = self.theme_rc();
+        let avail = self.available_rect();
+        let h = theme.metrics.row_height + 2.0;
+        let style = self.full_width_leaf_style(h);
+        let (node, bar_rect) = self.alloc_leaf_widget(Some(tid), style, avail.width, h);
+
+        if labels.is_empty() {
+            self.paint_node(node, move |ctx, r| {
+                ctx.canvas.fill_round_rect(
+                    r,
+                    theme.metrics.corner_radius,
+                    Paint::Solid(theme.palette.bg_input.mul_alpha(0.8)),
+                );
+            });
+            return Response {
+                id: tid,
+                rect: bar_rect,
+                ..Response::default()
+            };
+        }
+        let bar_enabled = self.is_enabled();
+        if bar_enabled {
+            self.register_focusable(tid);
+        }
+        let bar_focused = bar_enabled && self.memory.focused == Some(tid);
+        let mut out = Response {
+            id: tid,
+            rect: bar_rect,
+            focused: bar_focused,
+            ..Response::default()
+        };
+        if bar_focused {
+            let n = labels.len();
+            if self.input.key_pressed(Key::ArrowRight) {
+                *active = (*active + 1) % n;
+                out.changed = true;
+            } else if self.input.key_pressed(Key::ArrowLeft) {
+                *active = (*active + n - 1) % n;
+                out.changed = true;
+            }
+        }
+        let tab_w = (bar_rect.width - 4.0) / (labels.len() as f32);
+        let mut states = Vec::with_capacity(labels.len());
+        let mut owned_labels = Vec::with_capacity(labels.len());
+        for (i, &lbl) in labels.iter().enumerate() {
+            let r = Rect::new(
+                bar_rect.x + 2.0 + (i as f32) * tab_w,
+                bar_rect.y + 2.0,
+                tab_w,
+                bar_rect.height - 4.0,
+            );
+            let item_id = tid.index(i);
+            let (resp, st) = self.interact_rect(item_id, r, CursorIcon::Pointer);
+            if resp.clicked && *active != i {
+                *active = i;
+                out.clicked = true;
+                out.changed = true;
+            }
+            if resp.hovered {
+                out.hovered = true;
+            }
+            states.push(st);
+            owned_labels.push(lbl.to_string());
+        }
+        let focus_ring = self.record_focus_ring(bar_rect, bar_focused);
+        let active_idx = *active;
+        self.paint_node(node, move |ctx, r| {
+            ctx.canvas.fill_round_rect(
+                r,
+                theme.metrics.corner_radius,
+                Paint::Solid(theme.palette.bg_input.mul_alpha(0.8)),
+            );
+            let tw = (r.width - 4.0) / (owned_labels.len() as f32);
+            for (i, lbl) in owned_labels.iter().enumerate() {
+                let tr = Rect::new(r.x + 2.0 + (i as f32) * tw, r.y + 2.0, tw, r.height - 4.0);
+                let st = states.get(i).copied().unwrap_or_default();
+                ctx.painter
+                    .paint_tab(ctx.canvas, tr, lbl, active_idx == i, st, &theme);
+            }
+            if focus_ring && bar_focused {
+                ctx.painter
+                    .paint_focus_ring(ctx.canvas, r, theme.metrics.corner_radius, &theme);
+            }
+        });
+        out
+    }
+
+    /// Horizontal floating-point slider clamping `value` in `[min, max]`.
+    pub fn slider(&mut self, label: &str, value: &mut f32, min: f32, max: f32) -> Response {
+        let sid = self.current_id().child("sld").child(label);
+        let theme = self.theme_rc();
+        let avail = self.available_rect();
+        let style = self.full_width_leaf_style(36.0);
+        let (node, rect) = self.alloc_leaf_widget(Some(sid), style, avail.width, 36.0);
+        let (mut resp, st) = self.interact_rect(sid, rect, CursorIcon::ResizeH);
+        if !st.disabled {
+            self.register_focusable(sid);
+        }
+
+        let span = (max - min).max(1e-6);
+        if resp.active && self.input.left_down {
+            let inset = 8.0f32;
+            let track_w = (rect.width - inset * 2.0).max(1.0);
+            let t = ((self.input.mouse_pos.x - (rect.x + inset)) / track_w).clamp(0.0, 1.0);
+            let next = min + t * span;
+            if (next - *value).abs() > 1e-6 {
+                *value = next;
+                resp.changed = true;
+            }
+        } else if !st.disabled && resp.focused {
+            let step = span
+                * if self.input.modifiers.shift {
+                    0.01
+                } else {
+                    0.05
+                };
+            if self.input.key_pressed(Key::ArrowLeft) {
+                *value = (*value - step).clamp(min, max);
+                resp.changed = true;
+            } else if self.input.key_pressed(Key::ArrowRight) {
+                *value = (*value + step).clamp(min, max);
+                resp.changed = true;
+            }
+        }
+        *value = value.clamp(min, max);
+        let frac = (*value - min) / span;
+        let val_str = format_num(*value);
+        let label_owned = label.to_string();
+        let focus_ring = self.record_focus_ring(rect, st.focused);
+        self.paint_node(node, move |ctx, r| {
+            ctx.painter
+                .paint_slider(ctx.canvas, r, frac, (&label_owned, &val_str), st, &theme);
+            if focus_ring {
+                ctx.painter
+                    .paint_focus_ring(ctx.canvas, r, theme.metrics.corner_radius, &theme);
+            }
+        });
+        resp
+    }
+
+    /// Horizontal integer slider clamping `value` in `[min, max]`.
+    pub fn slider_int(&mut self, label: &str, value: &mut i32, min: i32, max: i32) -> Response {
+        let sid = self.current_id().child("sld").child(label);
+        let was_focused = self.memory.focused == Some(sid);
+        let mut f = *value as f32;
+        let mut resp = self.slider(label, &mut f, min as f32, max as f32);
+        let mut next = if was_focused && !resp.active && self.input.key_pressed(Key::ArrowLeft) {
+            (*value - 1).clamp(min, max)
+        } else if was_focused && !resp.active && self.input.key_pressed(Key::ArrowRight) {
+            (*value + 1).clamp(min, max)
+        } else {
+            (f.round() as i32).clamp(min, max)
+        };
+        next = next.clamp(min, max);
+        if next != *value {
+            *value = next;
+            resp.changed = true;
+        }
+        resp
+    }
+
+    /// Compact horizontal drag-to-scrub numeric inspector box (`speed` units per pixel dragged).
+    pub fn drag_value(
+        &mut self,
+        label: &str,
+        value: &mut f32,
+        speed: f32,
+        min: f32,
+        max: f32,
+    ) -> Response {
+        let did = self.current_id().child("drag").child(label);
+        let theme = self.theme_rc();
+        let avail = self.available_rect();
+        let h = theme.metrics.row_height;
+        let style = self.full_width_leaf_style(h);
+        let (node, rect) = self.alloc_leaf_widget(Some(did), style, avail.width, h);
+        let box_w = (rect.width * 0.42).clamp(72.0, 120.0);
+        let box_r = Rect::new(rect.right() - box_w, rect.y, box_w, rect.height);
+        let (mut resp, st) = self.interact_rect(did, box_r, CursorIcon::ResizeH);
+        if !st.disabled {
+            self.register_focusable(did);
+        }
+
+        if resp.active
+            && self.input.left_down
+            && !self.input.left_pressed
+            && self.input.mouse_delta.x.abs() > 0.01
+        {
+            let mult = if self.input.modifiers.shift { 0.2 } else { 1.0 };
+            let next = (*value + self.input.mouse_delta.x * speed * mult).clamp(min, max);
+            if (next - *value).abs() > 1e-6 {
+                *value = next;
+                resp.changed = true;
+            }
+        } else if !st.disabled && resp.focused {
+            let step = speed * if self.input.modifiers.shift { 1.0 } else { 5.0 };
+            if self.input.key_pressed(Key::ArrowLeft) {
+                *value = (*value - step).clamp(min, max);
+                resp.changed = true;
+            } else if self.input.key_pressed(Key::ArrowRight) {
+                *value = (*value + step).clamp(min, max);
+                resp.changed = true;
+            }
+        }
+
+        let focus_ring = self.record_focus_ring(box_r, st.focused);
+        let label_owned = label.to_string();
+        let val_str = format_num(*value);
+        self.paint_node(node, move |ctx, r| {
+            let bw = (r.width * 0.42).clamp(72.0, 120.0);
+            let br = Rect::new(r.right() - bw, r.y, bw, r.height);
+            let p = &theme.palette;
+            let alpha = if st.disabled { 0.45 } else { 1.0 };
+            ctx.canvas.save();
+            ctx.canvas.set_font_id(theme.metrics.font_id);
+            ctx.canvas.set_text_align(TextAlign::Left);
+            ctx.canvas.set_text_baseline(TextBaseline::Middle);
+            ctx.canvas.draw_text(
+                &label_owned,
+                r.x,
+                r.center().y,
+                theme.metrics.font_size,
+                p.text.mul_alpha(alpha),
+            );
+            ctx.canvas.restore();
+
+            let bg = p
+                .bg_input
+                .lerp(p.bg_widget_hover, st.hover_t * 0.45)
+                .mul_alpha(alpha);
+            ctx.canvas
+                .fill_round_rect(br, theme.metrics.corner_radius, Paint::Solid(bg));
+            let bcol = if st.active || st.hovered {
+                p.border_focus.with_alpha(0.75)
+            } else {
+                p.border
+            }
+            .mul_alpha(alpha);
+            ctx.canvas.stroke_round_rect(
+                br,
+                theme.metrics.corner_radius,
+                Paint::Solid(bcol),
+                theme.metrics.border_width,
+            );
+            ctx.canvas.save();
+            ctx.canvas.set_font_id(theme.metrics.font_id);
+            ctx.canvas.set_text_align(TextAlign::Center);
+            ctx.canvas.set_text_baseline(TextBaseline::Middle);
+            ctx.canvas.draw_text(
+                &val_str,
+                br.center().x,
+                br.center().y,
+                theme.metrics.font_size,
+                p.accent.mul_alpha(alpha),
+            );
+            ctx.canvas.restore();
+            if focus_ring {
+                ctx.painter
+                    .paint_focus_ring(ctx.canvas, br, theme.metrics.corner_radius, &theme);
+            }
+        });
+        resp
+    }
+
+    /// Interactive RGB color swatch that expands inline RGB sliders when clicked.
+    pub fn color_edit(&mut self, label: &str, color: &mut Color) -> Response {
+        let cid = self.current_id().child("col_ed").child(label);
+        let mut open = self.memory.get_bool(cid, false);
+        let theme = self.theme_rc();
+        let avail = self.available_rect();
+        let h = theme.metrics.row_height;
+        let style = self.full_width_leaf_style(h);
+        let (node, rect) = self.alloc_leaf_widget(Some(cid), style, avail.width, h);
+        let sw_w = 54.0f32;
+        let sw_r = Rect::new(rect.right() - sw_w, rect.y + 3.0, sw_w, rect.height - 6.0);
+        let (mut resp, st) = self.interact_rect(cid, sw_r, CursorIcon::Pointer);
+        if !st.disabled {
+            self.register_focusable(cid);
+            if resp.focused
+                && (self.input.key_pressed(Key::Enter) || self.input.key_pressed(Key::Space))
+            {
+                resp.clicked = true;
+            }
+        }
+        if resp.clicked {
+            open = !open;
+            self.memory.set_bool(cid, open);
+        }
+
+        let focus_ring = self.record_focus_ring(sw_r, st.focused);
+        let label_owned = label.to_string();
+        let swatch_col = *color;
+        self.paint_node(node, move |ctx, r| {
+            let sr = Rect::new(r.right() - sw_w, r.y + 3.0, sw_w, r.height - 6.0);
+            let p = &theme.palette;
+            let alpha = if st.disabled { 0.45 } else { 1.0 };
+            ctx.canvas.save();
+            ctx.canvas.set_font_id(theme.metrics.font_id);
+            ctx.canvas.set_text_align(TextAlign::Left);
+            ctx.canvas.set_text_baseline(TextBaseline::Middle);
+            ctx.canvas.draw_text(
+                &label_owned,
+                r.x,
+                r.center().y,
+                theme.metrics.font_size,
+                p.text.mul_alpha(alpha),
+            );
+            ctx.canvas.restore();
+            ctx.canvas.fill_round_rect(
+                sr,
+                theme.metrics.corner_radius * 0.7,
+                Paint::Solid(swatch_col.mul_alpha(alpha)),
+            );
+            ctx.canvas.stroke_round_rect(
+                sr,
+                theme.metrics.corner_radius * 0.7,
+                Paint::Solid(
+                    if st.hovered || open {
+                        p.border_focus
+                    } else {
+                        p.border
+                    }
+                    .mul_alpha(alpha),
+                ),
+                1.4,
+            );
+            if focus_ring {
+                ctx.painter.paint_focus_ring(
+                    ctx.canvas,
+                    sr,
+                    theme.metrics.corner_radius * 0.7,
+                    &theme,
+                );
+            }
+        });
+
+        if open {
+            self.id_stack.push(cid);
+            self.indent(12.0, |ui| {
+                let r1 = ui.slider("R", &mut color.r, 0.0, 1.0);
+                let r2 = ui.slider("G", &mut color.g, 0.0, 1.0);
+                let r3 = ui.slider("B", &mut color.b, 0.0, 1.0);
+                if r1.changed || r2.changed || r3.changed {
+                    resp.changed = true;
+                }
+            });
+            self.id_stack.pop();
+        }
+        resp
+    }
+
+    /// Dropdown combo box whose option menu floats above all panels in the overlay layer.
+    pub fn combo_box(&mut self, id: &str, options: &[&str], selected: &mut usize) -> Response {
+        let cid = self.current_id().child("combo").child(id);
+        let theme = self.theme_rc();
+        let avail = self.available_rect();
+        let h = theme.metrics.row_height;
+        let style = self.full_width_leaf_style(h);
+        let (node, rect) = self.alloc_leaf_widget(Some(cid), style, avail.width, h);
+
+        let sel_key = cid.child("__sel");
+        let mut changed = false;
+        if let Some(picked) = self.memory.take_state::<usize>(sel_key) {
+            if picked < options.len() && picked != *selected {
+                *selected = picked;
+                changed = true;
+            }
+        }
+        if !options.is_empty() && *selected >= options.len() {
+            *selected = options.len() - 1;
+        }
+
+        let (mut resp, st) = self.interact_rect(cid, rect, CursorIcon::Pointer);
+        if !st.disabled {
+            self.register_focusable(cid);
+            if resp.focused {
+                if self.input.key_pressed(Key::Enter) || self.input.key_pressed(Key::Space) {
+                    resp.clicked = true;
+                } else if !options.is_empty() && self.input.key_pressed(Key::ArrowDown) {
+                    *selected = (*selected + 1) % options.len();
+                    changed = true;
+                } else if !options.is_empty() && self.input.key_pressed(Key::ArrowUp) {
+                    *selected = (*selected + options.len() - 1) % options.len();
+                    changed = true;
+                }
+            }
+        }
+        resp.changed = changed;
+        let mut is_open = self.memory.open_popup == Some(cid);
+        if resp.clicked {
+            is_open = !is_open;
+            self.memory.open_popup = if is_open { Some(cid) } else { None };
+        }
+
+        let popup_speed = theme.metrics.popup_anim_speed * theme.metrics.anim_speed;
+        let open_t = self.memory.animate(
+            cid.child("__open").0,
+            if is_open && !st.disabled { 1.0 } else { 0.0 },
+            popup_speed,
+        );
+
+        let sel_txt = if options.is_empty() {
+            String::new()
+        } else {
+            options[*selected].to_string()
+        };
+        let focus_ring = self.record_focus_ring(rect, st.focused);
+        let combo_theme = theme.clone();
+        self.paint_node(node, move |ctx, r| {
+            ctx.painter
+                .paint_combo(ctx.canvas, r, &sel_txt, is_open, st, &combo_theme);
+            if focus_ring {
+                ctx.painter.paint_focus_ring(
+                    ctx.canvas,
+                    r,
+                    combo_theme.metrics.corner_radius,
+                    &combo_theme,
+                );
+            }
+        });
+
+        if (is_open || open_t > 0.02) && !st.disabled && !options.is_empty() {
+            let mut owned = Vec::with_capacity(options.len());
+            for &opt in options.iter() {
+                owned.push(opt.to_string());
+            }
+            let cur_sel = *selected;
+            self.push_overlay(move |ov| {
+                let anchor = ov.rect(node);
+                let row_h = theme.metrics.row_height - 2.0;
+                let pad = 4.0f32;
+                let h = (owned.len() as f32) * row_h + pad * 2.0;
+                let mut y = anchor.bottom() + 4.0;
+                if y + h > ov.viewport.y - 6.0 {
+                    y = (anchor.y - h - 4.0).max(6.0);
+                }
+                let pop = Rect::new(anchor.x, y, anchor.width, h);
+                let mpos = ov.input.mouse_pos;
+                let mut hovered_idx: Option<usize> = None;
+
+                if is_open {
+                    ov.register_popup_rect(pop);
+                    for i in 0..owned.len() {
+                        let r = Rect::new(
+                            pop.x + pad,
+                            pop.y + pad + (i as f32) * row_h,
+                            pop.width - pad * 2.0,
+                            row_h,
+                        );
+                        if r.contains(mpos) {
+                            hovered_idx = Some(i);
+                            *ov.cursor = CursorIcon::Pointer;
+                            if ov.input.left_released {
+                                ov.memory.set_state(sel_key, i);
+                                ov.memory.open_popup = None;
+                            }
+                        }
+                    }
+                    if ov.input.left_pressed && !pop.contains(mpos) && !anchor.contains(mpos) {
+                        ov.memory.open_popup = None;
+                    }
+                }
+
+                ov.painter.paint_combo_popup(
+                    ov.canvas,
+                    pop,
+                    &owned,
+                    (cur_sel, hovered_idx),
+                    open_t,
+                    &theme,
+                );
+            });
+        }
+        resp
+    }
+
+    /// Attaches a right-click context menu to `resp`, returning `Some(index)` when the user
+    /// selects an action from `items`.
+    pub fn context_menu(&mut self, resp: &Response, items: &[&str]) -> Option<usize> {
+        if items.is_empty() {
+            return None;
+        }
+        let cid = resp.id.child("__ctx");
+        let sel_key = cid.child("__sel");
+        let pos_key = cid.child("__pos");
+        let picked = self.memory.take_state::<usize>(sel_key);
+        if resp.right_clicked {
+            self.memory.open_popup = Some(cid);
+            self.memory.set_state(pos_key, self.input.mouse_pos);
+        }
+
+        let theme = self.theme_rc();
+        let is_open = self.memory.open_popup == Some(cid);
+        let popup_speed = theme.metrics.popup_anim_speed * theme.metrics.anim_speed;
+        let open_t = self.memory.animate(
+            cid.child("__open").0,
+            if is_open { 1.0 } else { 0.0 },
+            popup_speed,
+        );
+        if is_open || open_t > 0.02 {
+            let draw_pos = self.memory.get_state(pos_key, Vec2::ZERO);
+            let mut owned = Vec::with_capacity(items.len());
+            for &it in items.iter() {
+                owned.push(it.to_string());
+            }
+            self.push_overlay(move |ov| {
+                let row_h = theme.metrics.row_height - 2.0;
+                let pad = 4.0f32;
+                let mut max_w = 136.0f32;
+                for it in owned.iter() {
+                    let w =
+                        ov.measure_text(it, theme.metrics.font_size, theme.metrics.font_id) + 28.0;
+                    if w > max_w {
+                        max_w = w;
+                    }
+                }
+                let h = (owned.len() as f32) * row_h + pad * 2.0;
+                let mx = draw_pos
+                    .x
+                    .clamp(6.0, (ov.viewport.x - max_w - 6.0).max(6.0));
+                let my = draw_pos.y.clamp(6.0, (ov.viewport.y - h - 6.0).max(6.0));
+                let pop = Rect::new(mx, my, max_w, h);
+                let mpos = ov.input.mouse_pos;
+                let mut hovered_idx: Option<usize> = None;
+
+                if is_open {
+                    ov.register_popup_rect(pop);
+                    for i in 0..owned.len() {
+                        let r = Rect::new(
+                            pop.x + pad,
+                            pop.y + pad + (i as f32) * row_h,
+                            pop.width - pad * 2.0,
+                            row_h,
+                        );
+                        if r.contains(mpos) {
+                            hovered_idx = Some(i);
+                            *ov.cursor = CursorIcon::Pointer;
+                            if ov.input.left_released {
+                                ov.memory.set_state(sel_key, i);
+                                ov.memory.open_popup = None;
+                            }
+                        }
+                    }
+                    if ov.input.left_pressed && !pop.contains(mpos) {
+                        ov.memory.open_popup = None;
+                    }
+                }
+
+                ov.painter.paint_combo_popup(
+                    ov.canvas,
+                    pop,
+                    &owned,
+                    (usize::MAX, hovered_idx),
+                    open_t,
+                    &theme,
+                );
+            });
+        }
+        picked
+    }
+
+    /// Attaches a floating hover tooltip to `resp` (rendered on top of all panels in the overlay
+    /// layer, inheriting the active scoped [`Theme`]).
+    pub fn tooltip(&mut self, resp: &Response, text: &str) {
+        if resp.hovered && !text.is_empty() {
+            let pos = Vec2::new(self.input.mouse_pos.x + 14.0, self.input.mouse_pos.y + 18.0);
+            let text_owned = text.to_string();
+            let theme = self.theme_rc();
+            self.push_overlay(move |ov| {
+                let tw = ov.measure_text(
+                    &text_owned,
+                    theme.metrics.font_size - 0.5,
+                    theme.metrics.font_id,
+                ) + 20.0;
+                let th = 26.0f32;
+                let tx = pos.x.clamp(6.0, (ov.viewport.x - tw - 6.0).max(6.0));
+                let ty = pos.y.clamp(6.0, (ov.viewport.y - th - 6.0).max(6.0));
+                ov.painter
+                    .paint_tooltip(ov.canvas, Rect::new(tx, ty, tw, th), &text_owned, &theme);
+            });
+        }
+    }
+}
+
+fn format_num(v: f32) -> String {
+    if (v - v.round()).abs() < 0.005 {
+        format!("{:.0}", v)
+    } else if v.abs() >= 100.0 {
+        format!("{:.1}", v)
+    } else {
+        format!("{:.2}", v)
+    }
+}

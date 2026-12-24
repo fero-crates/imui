@@ -1013,6 +1013,545 @@ fn test_selectable_list_arrow_up_down_navigation() {
     assert_eq!(selected, 1);
 }
 
+#[test]
+fn test_flexbox_spacer_justify_wrap_grid_template_and_group_zero_lag() {
+    let mut ctx = Context::new();
+    let mut left_id = WidgetId::ROOT;
+    let mut right_id = WidgetId::ROOT;
+    let mut grp_id = WidgetId::ROOT;
+    let mut chip_ids: Vec<WidgetId> = Vec::new();
+    let mut grid_a = WidgetId::ROOT;
+    let mut grid_b = WidgetId::ROOT;
+
+    // Frame 1: single-frame build -> solve -> backfill -> paint
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel("fx", Rect::new(20.0, 20.0, 328.0, 360.0), None, |ui| {
+            // Inner width = 328 - 28 (panel padding 14*2) = 300px
+            ui.row(|ui| {
+                left_id = ui.button_styled("Left", ButtonKind::Default, Some(80.0)).id;
+                ui.spacer();
+                right_id = ui.primary_button("Right").id;
+            });
+
+            // Group auto-sizes to exact child height on Frame 1
+            ui.group("auto_grp", |ui| {
+                ui.button_styled("One", ButtonKind::Default, Some(100.0));
+                ui.button_styled("Two", ButtonKind::Default, Some(100.0));
+            });
+            grp_id = WidgetId::ROOT.child("fx").child("grp").child("auto_grp");
+
+            // Auto-wrapping tag strip: 4 × 90px chips with 8px gap in 300px wraps onto 2 rows
+            ui.flex_wrap(8.0, |ui| {
+                for i in 0..4 {
+                    ui.push_id_index(i, |ui| {
+                        chip_ids.push(ui.button_styled("Chip", ButtonKind::Ghost, Some(90.0)).id);
+                    });
+                }
+            });
+
+            // CSS Grid template: 100px + 1fr with 8px gap in 300px -> col0=100, col1=192
+            ui.grid_template(
+                vec![track_px(100.0), fr(1.0)],
+                vec![track_px(32.0)],
+                |ui| {
+                    grid_a = ui.button_styled("A", ButtonKind::Default, Some(100.0)).id;
+                    ui.grow(1.0, |ui| {
+                        grid_b = ui.button("B").id;
+                    });
+                },
+            );
+        });
+    });
+
+    let lr = ctx.widget_rect(left_id).expect("left rect backfilled");
+    let rr = ctx.widget_rect(right_id).expect("right rect backfilled");
+    // Panel inner spans x = 34..334; `Right` pushed flush to x_right == 334!
+    assert!((lr.x - 34.0).abs() < 1.0, "left.x = {}", lr.x);
+    assert!(
+        (rr.right() - 334.0).abs() < 1.5,
+        "expected right.right() ~= 334, got {}",
+        rr.right()
+    );
+    assert!(rr.x > lr.right() + 50.0);
+
+    // Group height matches 2 rows + spacing + 20px padding on Frame 1 (no 64px lag!)
+    let gr = ctx.widget_rect(grp_id).expect("group rect backfilled");
+    assert!(
+        gr.height > 75.0 && gr.height < 110.0,
+        "unexpected group height {}",
+        gr.height
+    );
+
+    // 4th chip wrapped onto second line!
+    let c0 = ctx.widget_rect(chip_ids[0]).unwrap();
+    let c3 = ctx.widget_rect(chip_ids[3]).unwrap();
+    assert!(
+        c3.y > c0.y + 20.0,
+        "expected chip 3 to wrap below chip 0: c0.y={}, c3.y={}",
+        c0.y,
+        c3.y
+    );
+
+    let ga = ctx.widget_rect(grid_a).unwrap();
+    let gb = ctx.widget_rect(grid_b).unwrap();
+    assert!((ga.width - 100.0).abs() < 1.0);
+    assert!(
+        (gb.x - (ga.right() + 8.0)).abs() < 1.5,
+        "expected grid_b.x ~= {}, got {}",
+        ga.right() + 8.0,
+        gb.x
+    );
+
+    // Frame 2: clicking `Right` at its layout-solved center works synchronously
+    let mut right_clicked = false;
+    ctx.input_mut().set_mouse_pos(rr.center().x, rr.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel("fx", Rect::new(20.0, 20.0, 328.0, 360.0), None, |ui| {
+            ui.row(|ui| {
+                ui.button_styled("Left", ButtonKind::Default, Some(80.0));
+                ui.spacer();
+                if ui.primary_button("Right").clicked {
+                    right_clicked = true;
+                }
+            });
+        });
+    });
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.panel("fx", Rect::new(20.0, 20.0, 328.0, 360.0), None, |ui| {
+            ui.row(|ui| {
+                ui.button_styled("Left", ButtonKind::Default, Some(80.0));
+                ui.spacer();
+                if ui.primary_button("Right").clicked {
+                    right_clicked = true;
+                }
+            });
+        });
+    });
+    assert!(right_clicked);
+}
+
+#[test]
+fn test_custom_deferred_widget_receives_exact_flex_rect_on_frame_1() {
+    let mut ctx = Context::new();
+    let painted_w = std::rc::Rc::new(std::cell::Cell::new(0.0f32));
+    let painted_w_clone = painted_w.clone();
+
+    ctx.run(400.0, 200.0, 1.0 / 60.0, |ui| {
+        ui.panel("p", Rect::new(0.0, 0.0, 328.0, 100.0), None, |ui| {
+            // Inner width = 300px; fixed 100px button + 8px gap + flex_grow=1 deferred widget =
+            // 192px
+            ui.row(|ui| {
+                ui.button_styled("Fixed", ButtonKind::Default, Some(100.0));
+                ui.custom_deferred(
+                    "spark",
+                    LayoutStyle::default().grow(1.0).height(px(28.0)),
+                    move |canvas, _painter, rect, _resp| {
+                        painted_w_clone.set(rect.width);
+                        canvas.fill_round_rect(rect, 4.0, Paint::color(Color::CYAN));
+                    },
+                );
+            });
+        });
+    });
+
+    assert!(
+        (painted_w.get() - 192.0).abs() < 1.5,
+        "expected custom_deferred width ~= 192, got {}",
+        painted_w.get()
+    );
+}
+
+#[test]
+fn test_use_state_custom_measured_and_overlay_extensibility() {
+    let mut ctx = Context::new();
+    let measured_rect = std::rc::Rc::new(std::cell::Cell::new(Rect::new(0.0, 0.0, 0.0, 0.0)));
+    let overlay_ran = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut state_val = 0u32;
+
+    for _ in 0..2 {
+        let mr = measured_rect.clone();
+        let or = overlay_ran.clone();
+        ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+            ui.panel("ext", Rect::new(10.0, 10.0, 228.0, 200.0), None, |ui| {
+                // Inner width = 200px
+                let counter = ui.use_state("custom_counter", || 10u32);
+                *counter += 1;
+                state_val = *counter;
+
+                // Dynamic measure: height = available_width * 0.5 -> 200 x 100
+                ui.custom_measured(
+                    "adaptive_box",
+                    LayoutStyle::default().width(pct(1.0)),
+                    |avail_w, _| {
+                        let w = avail_w.unwrap_or(100.0);
+                        Vec2::new(w, w * 0.5)
+                    },
+                    move |canvas, _, r, _| {
+                        mr.set(r);
+                        canvas.fill_round_rect(r, 4.0, Paint::color(Color::GOLD));
+                    },
+                );
+            });
+
+            ui.overlay(move |canvas, _, viewport| {
+                or.set(true);
+                canvas.fill_rect(
+                    Rect::new(viewport.x - 40.0, 8.0, 32.0, 16.0),
+                    Paint::color(Color::CYAN),
+                );
+            });
+        });
+    }
+
+    assert_eq!(state_val, 12);
+    assert!(overlay_ran.get());
+    let r = measured_rect.get();
+    assert!((r.width - 200.0).abs() < 1.5, "width = {}", r.width);
+    assert!((r.height - 100.0).abs() < 1.5, "height = {}", r.height);
+}
+
+#[test]
+fn test_floating_window_click_to_front_z_order() {
+    let mut ctx = Context::new();
+    let a_pos = Vec2::new(20.0, 20.0);
+    let a_size = Vec2::new(220.0, 180.0);
+    let b_pos = Vec2::new(100.0, 40.0);
+    let b_size = Vec2::new(220.0, 180.0);
+    let b_rect = Rect::new(b_pos.x, b_pos.y, b_size.x, b_size.y);
+    let mut a_btn_id = WidgetId::new("");
+    let mut b_btn_id = WidgetId::new("");
+
+    // Frame 1: open both overlapping windows -> B is added last, so B starts on top.
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.window("Window A", a_pos, a_size, |ui| {
+            ui.row(|ui| {
+                ui.spacer();
+                a_btn_id = ui
+                    .button_styled("A_Btn", ButtonKind::Default, Some(80.0))
+                    .id;
+            });
+        });
+        ui.window("Window B", b_pos, b_size, |ui| {
+            b_btn_id = ui
+                .button_styled("B_Btn", ButtonKind::Default, Some(80.0))
+                .id;
+        });
+    });
+
+    let win_a_id = WidgetId::ROOT.child("win").child("Window A");
+    let win_b_id = WidgetId::ROOT.child("win").child("Window B");
+    assert_eq!(ctx.top_window(), Some(win_b_id));
+    let a_btn_rect = ctx.widget_rect(a_btn_id).expect("a_btn_rect");
+    let b_btn_rect = ctx.widget_rect(b_btn_id).expect("b_btn_rect");
+    // A_Btn lies inside the overlap region with Window B.
+    assert!(b_rect.contains(a_btn_rect.center()));
+
+    // Frame 2-3: click exposed left region of Window A -> brings Window A to front!
+    ctx.input_mut().set_mouse_pos(45.0, 80.0);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.window("Window A", a_pos, a_size, |ui| {
+            ui.row(|ui| {
+                ui.spacer();
+                ui.button_styled("A_Btn", ButtonKind::Default, Some(80.0));
+            });
+        });
+        ui.window("Window B", b_pos, b_size, |ui| {
+            ui.button_styled("B_Btn", ButtonKind::Default, Some(80.0));
+        });
+    });
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.window("Window A", a_pos, a_size, |ui| {
+            ui.row(|ui| {
+                ui.spacer();
+                ui.button_styled("A_Btn", ButtonKind::Default, Some(80.0));
+            });
+        });
+        ui.window("Window B", b_pos, b_size, |ui| {
+            ui.button_styled("B_Btn", ButtonKind::Default, Some(80.0));
+        });
+    });
+    assert_eq!(ctx.top_window(), Some(win_a_id));
+
+    // Frame 4-5: click A_Btn (which overlaps Window B) -> A_Btn clicks, B_Btn is blocked!
+    let mut a_clicked = false;
+    let mut b_clicked = false;
+    ctx.input_mut()
+        .set_mouse_pos(a_btn_rect.center().x, a_btn_rect.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.window("Window A", a_pos, a_size, |ui| {
+            ui.row(|ui| {
+                ui.spacer();
+                if ui
+                    .button_styled("A_Btn", ButtonKind::Default, Some(80.0))
+                    .clicked
+                {
+                    a_clicked = true;
+                }
+            });
+        });
+        ui.window("Window B", b_pos, b_size, |ui| {
+            if ui
+                .button_styled("B_Btn", ButtonKind::Default, Some(80.0))
+                .clicked
+            {
+                b_clicked = true;
+            }
+        });
+    });
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.window("Window A", a_pos, a_size, |ui| {
+            ui.row(|ui| {
+                ui.spacer();
+                if ui
+                    .button_styled("A_Btn", ButtonKind::Default, Some(80.0))
+                    .clicked
+                {
+                    a_clicked = true;
+                }
+            });
+        });
+        ui.window("Window B", b_pos, b_size, |ui| {
+            if ui
+                .button_styled("B_Btn", ButtonKind::Default, Some(80.0))
+                .clicked
+            {
+                b_clicked = true;
+            }
+        });
+    });
+    assert!(a_clicked, "expected top Window A button to receive click");
+    assert!(!b_clicked, "expected occluded Window B button to be blocked");
+
+    // Also verify B_Btn inside the overlap region is blocked while Window A is on top.
+    let mut b_hovered = false;
+    ctx.input_mut()
+        .set_mouse_pos(b_btn_rect.center().x, b_btn_rect.center().y);
+    ctx.run(600.0, 400.0, 1.0 / 60.0, |ui| {
+        ui.window("Window A", a_pos, a_size, |ui| {
+            ui.row(|ui| {
+                ui.spacer();
+                ui.button_styled("A_Btn", ButtonKind::Default, Some(80.0));
+            });
+        });
+        ui.window("Window B", b_pos, b_size, |ui| {
+            b_hovered = ui
+                .button_styled("B_Btn", ButtonKind::Default, Some(80.0))
+                .hovered;
+        });
+    });
+    assert!(
+        !b_hovered,
+        "expected occluded Window B button not to hover under Window A"
+    );
+}
+
+#[test]
+fn test_with_item_style_and_item_grow_zero_wrapper() {
+    let mut ctx = Context::new();
+    let mut query = String::new();
+    let mut input_id = WidgetId::new("");
+    let mut span_btn_id = WidgetId::new("");
+
+    ctx.run(500.0, 300.0, 1.0 / 60.0, |ui| {
+        // Panel inner width = 328 - 28 = 300px
+        ui.panel("direct", Rect::new(20.0, 20.0, 328.0, 220.0), None, |ui| {
+            ui.row(|ui| {
+                ui.button_styled("Go", ButtonKind::Default, Some(80.0));
+                input_id = ui
+                    .item_grow(1.0, |ui| ui.text_input("q", "Search...", &mut query))
+                    .id;
+            });
+
+            ui.grid_template(
+                vec![fr(1.0), fr(1.0)],
+                vec![track_px(32.0), track_px(32.0)],
+                |ui| {
+                    span_btn_id = ui
+                        .with_item_style(
+                            LayoutStyle {
+                                grid_column: Line::span(2),
+                                ..LayoutStyle::default()
+                            },
+                            |ui| ui.primary_button("Full Span"),
+                        )
+                        .id;
+                    ui.button("Left");
+                    ui.button("Right");
+                },
+            );
+        });
+    });
+
+    let ir = ctx.widget_rect(input_id).expect("input rect");
+    let sr = ctx.widget_rect(span_btn_id).expect("span button rect");
+    // 300 - 80 - 8 gap = 212px
+    assert!(
+        (ir.width - 212.0).abs() < 2.0,
+        "expected item_grow text_input width ~= 212, got {}",
+        ir.width
+    );
+    // Spans both 1fr columns across full 300px grid width
+    assert!(
+        (sr.width - 300.0).abs() < 2.0,
+        "expected grid span(2) button width ~= 300, got {}",
+        sr.width
+    );
+}
+
+#[test]
+fn test_duplicate_display_widgets_auto_disambiguated() {
+    let mut ctx = Context::new();
+    let mut lbl_a = WidgetId::new("");
+    let mut lbl_b = WidgetId::new("");
+    let mut bar_a = WidgetId::new("");
+    let mut bar_b = WidgetId::new("");
+
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("dup", Rect::new(10.0, 10.0, 260.0, 240.0), None, |ui| {
+            lbl_a = ui.label("—").id;
+            lbl_b = ui.label("—").id;
+            bar_a = ui.progress_bar(0.3, "").id;
+            bar_b = ui.progress_bar(0.7, "").id;
+        });
+    });
+
+    assert_ne!(lbl_a, lbl_b);
+    assert_ne!(bar_a, bar_b);
+    let ra = ctx.widget_rect(lbl_a).unwrap();
+    let rb = ctx.widget_rect(lbl_b).unwrap();
+    let pa = ctx.widget_rect(bar_a).unwrap();
+    let pb = ctx.widget_rect(bar_b).unwrap();
+    assert!(rb.y > ra.y + 10.0, "labels should stack: {} vs {}", ra.y, rb.y);
+    assert!(
+        pb.y > pa.y + 10.0,
+        "progress bars should stack: {} vs {}",
+        pa.y,
+        pb.y
+    );
+}
+
+#[test]
+fn test_context_gc_stale_state_and_padding_to_edges() {
+    let p = Padding::trbl(1.0, 2.0, 3.0, 4.0);
+    let edges = p.to_edges();
+    assert_eq!(edges, Edges::new(lp_px(1.0), lp_px(2.0), lp_px(3.0), lp_px(4.0)));
+    let edges_from: Edges<LengthPercentage> = Padding::xy(6.0, 12.0).into();
+    assert_eq!(edges_from, Edges::xy(lp_px(6.0), lp_px(12.0)));
+
+    let mut ctx = Context::new();
+    let mut show_temp = true;
+    let mut temp_val = 0u32;
+    let mut keep_val = 0u32;
+
+    // Frame 1: initialize both states and increment them to 11.
+    ctx.run(300.0, 200.0, 1.0 / 60.0, |ui| {
+        let k = ui.use_state("keep", || 10u32);
+        *k += 1;
+        keep_val = *k;
+        if show_temp {
+            let t = ui.use_state("temp", || 10u32);
+            *t += 1;
+            temp_val = *t;
+        }
+    });
+    assert_eq!(keep_val, 11);
+    assert_eq!(temp_val, 11);
+
+    // Hide `temp` for 6 frames while touching `keep`.
+    show_temp = false;
+    for _ in 0..6 {
+        ctx.run(300.0, 200.0, 1.0 / 60.0, |ui| {
+            let k = ui.use_state("keep", || 10u32);
+            *k += 1;
+            keep_val = *k;
+        });
+    }
+    let evicted = ctx.gc_stale_state(3);
+    assert!(evicted >= 1, "expected stale `temp` state to be evicted");
+
+    // Re-show `temp`: it must start fresh at 10+1=11 while `keep` continues at 18.
+    show_temp = true;
+    ctx.run(300.0, 200.0, 1.0 / 60.0, |ui| {
+        let k = ui.use_state("keep", || 10u32);
+        *k += 1;
+        keep_val = *k;
+        if show_temp {
+            let t = ui.use_state("temp", || 10u32);
+            *t += 1;
+            temp_val = *t;
+        }
+    });
+    assert_eq!(keep_val, 18);
+    assert_eq!(temp_val, 11);
+}
+
+#[test]
+fn test_dynamic_scroll_area_clip_backfill_inside_flex() {
+    let mut ctx = Context::new();
+
+    let run_scene =
+        |ctx: &mut Context, first_out: &mut (WidgetId, bool), hidden_out: &mut (WidgetId, bool)| {
+            ctx.run(500.0, 300.0, 1.0 / 60.0, |ui| {
+                ui.panel(
+                    "flex_sc",
+                    Rect::new(10.0, 10.0, 420.0, 220.0),
+                    None,
+                    |ui| {
+                        ui.flex(LayoutStyle::row().width(pct(1.0)).gap_px(12.0), |ui| {
+                            ui.button_styled("Sidebar", ButtonKind::Default, Some(100.0));
+                            ui.grow(1.0, |ui| {
+                                ui.scroll_area("inner", 80.0, |ui| {
+                                    for i in 0..8 {
+                                        let r = ui.button(&format!("Row {}", i));
+                                        if i == 0 {
+                                            *first_out = (r.id, r.hovered);
+                                        }
+                                        if i == 6 {
+                                            *hidden_out = (r.id, r.hovered);
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    },
+                );
+            });
+        };
+
+    let mut f_res = (WidgetId::new(""), false);
+    let mut h_res = (WidgetId::new(""), false);
+    run_scene(&mut ctx, &mut f_res, &mut h_res);
+    let first_btn_id = f_res.0;
+    let hidden_btn_id = h_res.0;
+
+    let r_first = ctx.widget_rect(first_btn_id).expect("first row rect");
+    let r_hidden = ctx.widget_rect(hidden_btn_id).expect("hidden row rect");
+    // Row 0 is shifted right by the 100px sidebar + 12px gap
+    assert!(r_first.x > 130.0, "expected row 0 x > 130, got {}", r_first.x);
+    assert!(r_hidden.y > r_first.y + 120.0);
+
+    // Hover Row 0 -> inside solved scroll clip -> hovered == true
+    ctx.input_mut()
+        .set_mouse_pos(r_first.center().x, r_first.center().y);
+    run_scene(&mut ctx, &mut f_res, &mut h_res);
+    assert!(f_res.1, "expected visible row 0 to be hovered");
+
+    // Hover Row 6 -> outside 80px scroll viewport -> blocked by backfilled clip -> hovered == false
+    ctx.input_mut()
+        .set_mouse_pos(r_hidden.center().x, r_hidden.center().y);
+    run_scene(&mut ctx, &mut f_res, &mut h_res);
+    assert!(
+        !h_res.1,
+        "expected clipped row 6 outside scroll_area not to report hovered"
+    );
+}
+
 #[cfg(feature = "software")]
 #[test]
 fn test_imui_with_software_renderer() {

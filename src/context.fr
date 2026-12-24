@@ -1,0 +1,535 @@
+//! Top-level immediate-mode UI [`Context`], [`Response`], text measurement bridge, and per-frame
+//! execution lifecycle.
+
+use std::rc::Rc;
+
+use canvas::{Canvas, Rect};
+use layout::{
+    AlignItems, Display, FlexDirection, LayoutTree, Size as LayoutSize, Style as LayoutStyle,
+    lp_px, px,
+};
+use math::Vec2;
+
+use crate::{
+    draw::{DrawOp, OverlayOp},
+    id::WidgetId,
+    input::{CursorIcon, InputState, Key},
+    layout_bridge::{ClipEntry, ClipKind, LayoutFrame, NodeMeta, estimate_text_width},
+    memory::Memory,
+    painter::{DefaultPainter, StylePainter},
+    theme::Theme,
+    ui::{DrawTarget, Ui},
+};
+
+// ---------------------------------------------------------------------------
+// Text measurement abstraction (exact via `font` when enabled, heuristic fallback otherwise)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "font")]
+pub(crate) struct TextMeasurer<'a> {
+    fonts: Option<&'a font::FontCollection>,
+}
+
+#[cfg(feature = "font")]
+impl<'a> TextMeasurer<'a> {
+    fn none() -> TextMeasurer<'a> {
+        TextMeasurer { fonts: None }
+    }
+
+    fn with_fonts(fonts: &'a font::FontCollection) -> TextMeasurer<'a> {
+        TextMeasurer { fonts: Some(fonts) }
+    }
+
+    pub(crate) fn width(&self, text: &str, size: f32, font_id: u32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        if let Some(fc) = self.fonts {
+            if !fc.is_empty() {
+                let style = font::TextStyle {
+                    font_size: size.max(4.0),
+                    font_id: font::FontId(font_id as usize),
+                    line_height: None,
+                    letter_spacing: 0.0,
+                };
+                let layout =
+                    font::TextLayout::compute(fc, text, style, font::LayoutOptions::default());
+                return layout.width();
+            }
+        }
+        estimate_text_width(text, size)
+    }
+}
+
+#[cfg(not(feature = "font"))]
+pub(crate) struct TextMeasurer<'a> {
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+#[cfg(not(feature = "font"))]
+impl<'a> TextMeasurer<'a> {
+    fn none() -> TextMeasurer<'a> {
+        TextMeasurer {
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn width(&self, text: &str, size: f32, _font_id: u32) -> f32 {
+        estimate_text_width(text, size)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Widget Interaction Response
+// ---------------------------------------------------------------------------
+
+/// Interaction result returned by every widget call on [`Ui`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Response {
+    /// Stable widget identifier.
+    pub id: WidgetId,
+    /// Screen-space bounding rectangle of this widget (exact previous-frame layout result on
+    /// steady-state frames, or Frame-1 estimate on first appearance).
+    pub rect: Rect,
+    /// Pointer is currently over this widget.
+    pub hovered: bool,
+    /// Widget is currently pressed or actively dragged.
+    pub active: bool,
+    /// Widget was clicked with the primary mouse button this frame.
+    pub clicked: bool,
+    /// Widget was clicked with the secondary (right) mouse button this frame.
+    pub right_clicked: bool,
+    /// Underlying value was modified by user interaction this frame.
+    pub changed: bool,
+    /// Widget currently holds keyboard focus.
+    pub focused: bool,
+}
+
+impl Default for Response {
+    fn default() -> Response {
+        Response {
+            id: WidgetId::ROOT,
+            rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            hovered: false,
+            active: false,
+            clicked: false,
+            right_clicked: false,
+            changed: false,
+            focused: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Context (cross-frame UI root)
+// ---------------------------------------------------------------------------
+
+/// Top-level immediate-mode UI context holding persistent cross-frame state, reusable per-frame
+/// [`layout::LayoutTree`], active [`Theme`], pluggable [`StylePainter`], [`InputState`], and
+/// output [`canvas::Canvas`].
+///
+/// Typical game loop integration:
+/// 1. Forward input events into `ctx.input_mut()` (or `ctx.input_mut().handle_window_event(&ev)`).
+/// 2. Call `let canvas = ctx.run(width, height, dt, |ui| { ... });`.
+/// 3. Render `canvas` via `canvas::CanvasRenderer` (GPU) or `canvas::SoftwareRenderer` (CPU).
+pub struct Context {
+    canvas: Canvas,
+    input: InputState,
+    theme: Theme,
+    painter: Box<dyn StylePainter>,
+    memory: Memory,
+    layout_tree: LayoutTree<NodeMeta>,
+    draw_list: Vec<DrawOp>,
+    window_layers: Vec<(WidgetId, Vec<DrawOp>)>,
+    modal_layer: Vec<DrawOp>,
+    overlay_list: Vec<OverlayOp>,
+    clips: Vec<ClipEntry>,
+    abs_rects: Vec<Rect>,
+    cursor: CursorIcon,
+    keyboard_navigation: bool,
+}
+
+impl Default for Context {
+    fn default() -> Context {
+        Context::new()
+    }
+}
+
+impl Context {
+    /// Creates a new [`Context`] using [`Theme::dark`] and [`DefaultPainter`].
+    pub fn new() -> Context {
+        Context::with_theme(Theme::dark())
+    }
+
+    /// Creates a new [`Context`] with an explicit initial [`Theme`].
+    pub fn with_theme(theme: Theme) -> Context {
+        Context {
+            canvas: Canvas::new(1280.0, 720.0),
+            input: InputState::new(),
+            theme,
+            painter: Box::new(DefaultPainter),
+            memory: Memory::new(),
+            layout_tree: LayoutTree::with_capacity(256),
+            draw_list: Vec::with_capacity(256),
+            window_layers: Vec::with_capacity(8),
+            modal_layer: Vec::with_capacity(32),
+            overlay_list: Vec::with_capacity(16),
+            clips: Vec::with_capacity(64),
+            abs_rects: Vec::with_capacity(256),
+            cursor: CursorIcon::Default,
+            keyboard_navigation: true,
+        }
+    }
+
+    /// Replaces the active [`StylePainter`] used to draw widgets across the entire UI.
+    pub fn set_painter<P: StylePainter + 'static>(&mut self, painter: P) {
+        self.painter = Box::new(painter);
+    }
+
+    /// Returns a reference to the active [`Theme`].
+    #[inline]
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// Returns a mutable reference to the active [`Theme`].
+    #[inline]
+    pub fn theme_mut(&mut self) -> &mut Theme {
+        &mut self.theme
+    }
+
+    /// Replaces the active [`Theme`].
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
+    /// Returns a reference to the current [`InputState`].
+    #[inline]
+    pub fn input(&self) -> &InputState {
+        &self.input
+    }
+
+    /// Returns a mutable reference to the [`InputState`] for feeding host events.
+    #[inline]
+    pub fn input_mut(&mut self) -> &mut InputState {
+        &mut self.input
+    }
+
+    /// Returns a reference to the underlying [`canvas::Canvas`] recorded during the last frame.
+    #[inline]
+    pub fn canvas(&self) -> &Canvas {
+        &self.canvas
+    }
+
+    /// Returns `true` if the pointer is currently hovering over or interacting with UI
+    /// (games should ignore world clicks when this returns `true`).
+    #[inline]
+    pub fn wants_pointer(&self) -> bool {
+        self.memory.pointer_over_ui || self.memory.active.is_some()
+    }
+
+    /// Returns `true` if a UI widget (such as a `text_input`) currently owns keyboard focus
+    /// (games should pause movement/hotkeys when this returns `true`).
+    #[inline]
+    pub fn wants_keyboard(&self) -> bool {
+        self.memory.focused.is_some()
+    }
+
+    /// Returns the recommended [`CursorIcon`] for the pointer this frame.
+    #[inline]
+    pub fn cursor_icon(&self) -> CursorIcon {
+        self.cursor
+    }
+
+    /// Returns the logical screen-space caret rectangle of the currently focused text editor,
+    /// suitable for positioning the OS IME candidate bar via `window::Window::set_ime_cursor_area`.
+    #[inline]
+    pub fn ime_cursor_rect(&self) -> Option<Rect> {
+        self.memory.ime_cursor_rect
+    }
+
+    /// Enables or disables global keyboard `Tab` / `Shift+Tab` focus navigation (default `true`).
+    ///
+    /// When set to `false`, `Tab` does not cycle widget focus and keyboard focus rings are hidden,
+    /// while clicking text inputs with the pointer continues to focus and edit text normally.
+    pub fn set_keyboard_navigation(&mut self, enabled: bool) {
+        self.keyboard_navigation = enabled;
+        if !enabled {
+            self.memory.keyboard_focus_visible = false;
+        }
+    }
+
+    /// Returns `true` if global keyboard `Tab` focus navigation is enabled.
+    #[inline]
+    pub fn keyboard_navigation(&self) -> bool {
+        self.keyboard_navigation
+    }
+
+    /// Returns the exact solved screen-space [`Rect`] of `id` from the most recently completed
+    /// frame, if present.
+    #[inline]
+    pub fn widget_rect(&self, id: WidgetId) -> Option<Rect> {
+        self.memory.rects.get(&id.0).copied()
+    }
+
+    /// Returns the current frontmost floating window [`WidgetId`] in Z-order, if any floating
+    /// windows have been opened.
+    #[inline]
+    pub fn top_window(&self) -> Option<WidgetId> {
+        self.memory.window_z_order.last().copied()
+    }
+
+    /// Immediately evicts persistent per-widget state and animations that have not been accessed
+    /// for more than `max_idle_frames` frames, returning the number of evicted entries.
+    ///
+    /// `Context` also runs automatic periodic garbage collection every 60 frames with a 180-frame
+    /// TTL; call this manually after major scene or screen transitions for immediate reclamation.
+    pub fn gc_stale_state(&mut self, max_idle_frames: u64) -> usize {
+        self.memory.gc_stale(max_idle_frames)
+    }
+
+    /// Translates a `window::Event` into [`InputState`] and automatically fetches OS clipboard
+    /// text when `Ctrl/Cmd+V` is pressed.
+    #[cfg(feature = "window")]
+    pub fn handle_window_event(&mut self, win: &window::Window, event: &window::Event) {
+        self.input.handle_window_event(event);
+        if let window::Event::KeyboardInput {
+            key: window::KeyCode::KeyV,
+            state: window::ElementState::Pressed,
+            modifiers,
+        } = *event
+        {
+            if modifiers.ctrl || modifiers.meta {
+                if let Ok(clip) = win.clipboard_get_text() {
+                    self.input.clipboard_text = clip;
+                }
+            }
+        }
+    }
+
+    /// Synchronizes frame outputs back to a `window::Window` in one call: updates the OS cursor
+    /// icon, positions the OS IME candidate bar at the focused caret, and writes any copied/cut
+    /// text to the OS clipboard.
+    #[cfg(feature = "window")]
+    pub fn sync_window(&mut self, win: &mut window::Window) {
+        win.set_cursor_icon(self.cursor.to_window_cursor());
+        if let Some(ime_r) = self.memory.ime_cursor_rect {
+            win.set_ime_cursor_area(
+                ime_r.x as i32,
+                ime_r.y as i32,
+                ime_r.width.max(1.0) as u32,
+                ime_r.height.max(1.0) as u32,
+            );
+        }
+        if let Some(copied) = self.input.take_clipboard_output() {
+            let _ = win.clipboard_set_text(&copied);
+        }
+    }
+
+    /// Runs a complete immediate-mode UI frame for a logical viewport of `width × height` pixels
+    /// and returns the populated [`canvas::Canvas`] ready for GPU or CPU rendering.
+    pub fn run<F>(&mut self, width: f32, height: f32, dt: f32, build: F) -> &Canvas
+    where
+        F: FnOnce(&mut Ui<'_>),
+    {
+        self.run_inner(width, height, dt, TextMeasurer::none(), build)
+    }
+
+    /// Runs an immediate-mode UI frame using an exact `font::FontCollection` for TrueType text
+    /// width and caret measurement.
+    #[cfg(feature = "font")]
+    pub fn run_with_fonts<F>(
+        &mut self,
+        width: f32,
+        height: f32,
+        dt: f32,
+        fonts: &font::FontCollection,
+        build: F,
+    ) -> &Canvas
+    where
+        F: FnOnce(&mut Ui<'_>),
+    {
+        self.run_inner(width, height, dt, TextMeasurer::with_fonts(fonts), build)
+    }
+
+    fn run_inner<F>(
+        &mut self,
+        width: f32,
+        height: f32,
+        dt: f32,
+        measurer: TextMeasurer<'_>,
+        build: F,
+    ) -> &Canvas
+    where
+        F: FnOnce(&mut Ui<'_>),
+    {
+        let w = width.max(1.0);
+        let h = height.max(1.0);
+        self.canvas.begin_frame(w, h);
+        self.memory.begin_frame(dt);
+        self.layout_tree.clear();
+        self.draw_list.clear();
+        self.window_layers.clear();
+        self.modal_layer.clear();
+        self.overlay_list.clear();
+        self.clips.clear();
+        self.abs_rects.clear();
+        self.cursor = CursorIcon::Default;
+
+        if self.input.left_pressed {
+            self.memory.keyboard_focus_visible = false;
+        }
+        let ime_composing = self
+            .input
+            .ime_preedit
+            .as_ref()
+            .is_some_and(|s| !s.is_empty());
+        let tab_navigated = self.handle_keyboard_focus_navigation(ime_composing);
+
+        let prev_popup_rect = self.memory.popup_rect;
+        if let Some(pr) = prev_popup_rect {
+            if pr.contains(self.input.mouse_pos) {
+                self.memory.pointer_over_ui = true;
+            }
+        }
+        self.memory.popup_rect = None;
+
+        let root_rect = Rect::new(0.0, 0.0, w, h);
+        let root_spacing = self.theme.metrics.item_spacing;
+        let base_theme = Rc::new(self.theme.clone());
+
+        let root_node = self.layout_tree.begin_with(
+            LayoutStyle {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: Some(AlignItems::FlexStart),
+                size: LayoutSize::new(px(w), px(h)),
+                gap: LayoutSize::new(lp_px(0.0), lp_px(root_spacing)),
+                ..LayoutStyle::default()
+            },
+            NodeMeta::none(),
+        );
+        self.clips.push(ClipEntry {
+            parent: None,
+            kind: ClipKind::Fixed(root_rect),
+            backfill_id: None,
+        });
+
+        {
+            let mut ui = Ui {
+                canvas: &mut self.canvas,
+                input: &mut self.input,
+                memory: &mut self.memory,
+                painter: &*self.painter,
+                measurer,
+                layout_tree: &mut self.layout_tree,
+                draw_list: &mut self.draw_list,
+                window_layers: &mut self.window_layers,
+                modal_layer: &mut self.modal_layer,
+                overlay_list: &mut self.overlay_list,
+                draw_target: DrawTarget::Base,
+                clips: &mut self.clips,
+                abs_rects: &mut self.abs_rects,
+                root_node,
+                cursor: &mut self.cursor,
+                theme_stack: vec![base_theme],
+                enabled_stack: vec![true],
+                tab_focus_stack: vec![self.keyboard_navigation],
+                id_stack: vec![WidgetId::ROOT],
+                layout_stack: vec![LayoutFrame::vertical(
+                    root_node,
+                    0,
+                    root_rect,
+                    root_spacing,
+                    root_rect,
+                )],
+                next_item_style: None,
+                viewport: Vec2::new(w, h),
+                popup_block_rect: prev_popup_rect,
+                current_window_id: None,
+                in_modal: false,
+                tab_navigated,
+                focused_child_rect: None,
+            };
+
+            build(&mut ui);
+            let _ = ui.layout_tree.end();
+
+            ui.solve_and_paint_all_layers();
+            ui.flush_overlays();
+        }
+
+        if self.input.left_released {
+            self.memory.active = None;
+        }
+        if !ime_composing && self.input.key_pressed(Key::Escape) {
+            self.memory.focused = None;
+            self.memory.keyboard_focus_visible = false;
+            self.memory.open_popup = None;
+        }
+
+        self.input.end_frame();
+        &self.canvas
+    }
+
+    fn handle_keyboard_focus_navigation(&mut self, ime_composing: bool) -> bool {
+        if !self.keyboard_navigation || ime_composing {
+            return false;
+        }
+        if self.input.key_pressed(Key::Tab) && !self.memory.prev_focusable_ids.is_empty() {
+            let list = &self.memory.prev_focusable_ids;
+            let len = list.len();
+            let cur_idx = self
+                .memory
+                .focused
+                .and_then(|fid| list.iter().position(|&x| x == fid));
+            let next_idx = match cur_idx {
+                Some(i) => {
+                    if self.input.modifiers.shift {
+                        (i + len - 1) % len
+                    } else {
+                        (i + 1) % len
+                    }
+                }
+                None => {
+                    if self.input.modifiers.shift {
+                        len - 1
+                    } else {
+                        0
+                    }
+                }
+            };
+            self.memory.focused = Some(list[next_idx]);
+            self.memory.keyboard_focus_visible = true;
+            return true;
+        }
+
+        if self.input.key_pressed(Key::ArrowDown) || self.input.key_pressed(Key::ArrowUp) {
+            if let Some(fid) = self.memory.focused {
+                let sels = &self.memory.prev_selectable_ids;
+                if let Some(pos) = sels.iter().position(|&(_, id)| id == fid) {
+                    let scope = sels[pos].0;
+                    let next_pos = if self.input.key_pressed(Key::ArrowDown) {
+                        if pos + 1 < sels.len() && sels[pos + 1].0 == scope {
+                            Some(pos + 1)
+                        } else {
+                            None
+                        }
+                    } else if pos > 0 && sels[pos - 1].0 == scope {
+                        Some(pos - 1)
+                    } else {
+                        None
+                    };
+                    if let Some(np) = next_pos {
+                        let target_id = sels[np].1;
+                        self.memory.focused = Some(target_id);
+                        self.memory.selectable_arrow_activated = Some(target_id);
+                        self.memory.keyboard_focus_visible = true;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}

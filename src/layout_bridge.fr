@@ -1,0 +1,434 @@
+//! Bridge between `imui`'s immediate-mode widget scopes and the `layout` Flexbox/Grid/Block
+//! solver, including generic leaf measurement hooks, post-layout callbacks, Frame-1 cursor
+//! fallbacks, and word/CJK line wrapping.
+
+use canvas::Rect;
+use layout::{AvailableSpace, NodeId, Size as LayoutSize};
+use math::Vec2;
+
+use crate::{id::WidgetId, memory::Memory};
+
+/// Primary stacking direction of a layout scope (used for default widget sizing heuristics and
+/// Frame-1 cursor fallback before the first layout solve completes).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Direction {
+    /// Stack child widgets top-to-bottom.
+    Vertical,
+    /// Stack child widgets left-to-right.
+    Horizontal,
+}
+
+/// Kind of active container scope on [`crate::Ui`]'s scope stack.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ScopeKind {
+    /// Standard Flexbox vertical/horizontal stack or generic `layout::Style` container.
+    Flex,
+    /// Uniform `ui.grid(cols, cell_h, ...)` CSS Grid container where children stretch to fill
+    /// cells.
+    UniformGrid,
+    /// Custom CSS Grid container (`ui.grid_template` / `ui.flex(LayoutStyle::grid())`).
+    CustomGrid,
+}
+
+/// Object-safe intrinsic leaf measurement callback invoked by `layout` during Phase 2.
+pub(crate) trait MeasureCallable {
+    fn measure(
+        &mut self,
+        known: LayoutSize<Option<f32>>,
+        avail: LayoutSize<AvailableSpace>,
+        measure_text: &dyn Fn(&str, f32, u32) -> f32,
+    ) -> LayoutSize<f32>;
+}
+
+struct FnMeasure<F>(F);
+
+impl<F> MeasureCallable for FnMeasure<F>
+where
+    F: FnMut(
+                LayoutSize<Option<f32>>,
+                LayoutSize<AvailableSpace>,
+                &dyn Fn(&str, f32, u32) -> f32,
+    ) -> LayoutSize<f32>,
+{
+    fn measure(
+        &mut self,
+        known: LayoutSize<Option<f32>>,
+        avail: LayoutSize<AvailableSpace>,
+        measure_text: &dyn Fn(&str, f32, u32) -> f32,
+    ) -> LayoutSize<f32> {
+        (self.0)(known, avail, measure_text)
+    }
+}
+
+/// Object-safe post-layout callback invoked once a node's exact screen-space [`Rect`] is solved.
+pub(crate) trait OnSolvedCallable {
+    fn on_solved(&mut self, rect: Rect, memory: &mut Memory);
+}
+
+struct FnOnSolved<F>(F);
+
+impl<F> OnSolvedCallable for FnOnSolved<F>
+where
+    F: FnMut(Rect, &mut Memory),
+{
+    fn on_solved(&mut self, rect: Rect, memory: &mut Memory) {
+        (self.0)(rect, memory);
+    }
+}
+
+/// Generic metadata attached to each [`layout::NodeId`] in the per-frame [`layout::LayoutTree`].
+pub(crate) struct NodeMeta {
+    /// Optional widget ID whose solved screen-space [`Rect`] is backfilled into `Memory` for
+    /// next-frame synchronous hit-testing.
+    pub(crate) widget_id: Option<WidgetId>,
+    /// Optional dynamic intrinsic content measurement hook invoked during `compute_layout`.
+    pub(crate) measure: Option<Box<dyn MeasureCallable>>,
+    /// Optional post-solve hook (e.g. writing exact scroll content height back into `Memory`).
+    pub(crate) on_solved: Option<Box<dyn OnSolvedCallable>>,
+}
+
+impl NodeMeta {
+    #[inline]
+    pub(crate) fn none() -> NodeMeta {
+        NodeMeta {
+            widget_id: None,
+            measure: None,
+            on_solved: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn widget(id: WidgetId) -> NodeMeta {
+        NodeMeta {
+            widget_id: Some(id),
+            measure: None,
+            on_solved: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_measure<F>(mut self, f: F) -> NodeMeta
+    where
+        F: FnMut(
+                    LayoutSize<Option<f32>>,
+                    LayoutSize<AvailableSpace>,
+                    &dyn Fn(&str, f32, u32) -> f32,
+        ) -> LayoutSize<f32>
+            + 'static,
+    {
+        self.measure = Some(Box::new(FnMeasure(f)));
+        self
+    }
+
+    #[inline]
+    pub(crate) fn with_on_solved<F>(mut self, f: F) -> NodeMeta
+    where
+        F: FnMut(Rect, &mut Memory) + 'static,
+    {
+        self.on_solved = Some(Box::new(FnOnSolved(f)));
+        self
+    }
+}
+
+/// Clipping entry resolved after [`layout::LayoutTree::compute_layout`] runs.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ClipEntry {
+    pub(crate) parent: Option<usize>,
+    pub(crate) kind: ClipKind,
+    /// Optional widget ID whose solved clip rect is backfilled into `Memory::clips` for exact
+    /// next-frame hit-test clipping inside dynamic Flexbox/Grid containers.
+    pub(crate) backfill_id: Option<WidgetId>,
+}
+
+/// Source rectangle for a [`ClipEntry`].
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum ClipKind {
+    /// Fixed screen-space rectangle (such as the viewport).
+    Fixed(Rect),
+    /// Dynamic rectangle resolved from a solved [`layout::NodeId`].
+    Node(NodeId),
+    /// Vertical scroll-area visual clip inheriting parent horizontal clip with optional vertical
+    /// bleed at the top/bottom scroll bounds.
+    ScrollVisual {
+        node: NodeId,
+        top_bleed: f32,
+        bot_bleed: f32,
+    },
+}
+
+/// Active container scope frame pushed onto [`crate::Ui`]'s scope stack.
+///
+/// Tracks both the live `layout::NodeId` + clip ID for the real two-pass solver AND a lightweight
+/// Frame-1 fallback cursor so widgets created for the very first time still return sensible
+/// `Response.rect` estimates synchronously during Frame 1.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct LayoutFrame {
+    pub(crate) node: NodeId,
+    pub(crate) clip_id: usize,
+    pub(crate) visual_clip_id: usize,
+    pub(crate) kind: ScopeKind,
+    pub(crate) bounds: Rect,
+    pub(crate) cursor: Vec2,
+    pub(crate) dir: Direction,
+    pub(crate) spacing: f32,
+    pub(crate) max_cross: f32,
+    pub(crate) max_extent: Vec2,
+    pub(crate) clip: Rect,
+    pub(crate) scroll_delta_y: f32,
+    pub(crate) auto_seq: usize,
+    pub(crate) grid_cols: usize,
+    pub(crate) grid_col: usize,
+    pub(crate) grid_cell_w: f32,
+    pub(crate) grid_cell_h: f32,
+}
+
+impl LayoutFrame {
+    pub(crate) fn vertical(
+        node: NodeId,
+        clip_id: usize,
+        bounds: Rect,
+        spacing: f32,
+        clip: Rect,
+    ) -> LayoutFrame {
+        LayoutFrame {
+            node,
+            clip_id,
+            visual_clip_id: clip_id,
+            kind: ScopeKind::Flex,
+            bounds,
+            cursor: Vec2::new(bounds.x, bounds.y),
+            dir: Direction::Vertical,
+            spacing,
+            max_cross: 0.0,
+            max_extent: Vec2::new(bounds.x, bounds.y),
+            clip,
+            scroll_delta_y: 0.0,
+            auto_seq: 0,
+            grid_cols: 0,
+            grid_col: 0,
+            grid_cell_w: 0.0,
+            grid_cell_h: 0.0,
+        }
+    }
+
+    pub(crate) fn horizontal(
+        node: NodeId,
+        clip_id: usize,
+        bounds: Rect,
+        spacing: f32,
+        clip: Rect,
+    ) -> LayoutFrame {
+        LayoutFrame {
+            node,
+            clip_id,
+            visual_clip_id: clip_id,
+            kind: ScopeKind::Flex,
+            bounds,
+            cursor: Vec2::new(bounds.x, bounds.y),
+            dir: Direction::Horizontal,
+            spacing,
+            max_cross: 0.0,
+            max_extent: Vec2::new(bounds.x, bounds.y),
+            clip,
+            scroll_delta_y: 0.0,
+            auto_seq: 0,
+            grid_cols: 0,
+            grid_col: 0,
+            grid_cell_w: 0.0,
+            grid_cell_h: 0.0,
+        }
+    }
+
+    pub(crate) fn grid(
+        node: NodeId,
+        clip_id: usize,
+        bounds: Rect,
+        cols: usize,
+        cell_h: f32,
+        spacing: f32,
+        clip: Rect,
+    ) -> LayoutFrame {
+        let c = cols.max(1);
+        let cell_w = ((bounds.width - spacing * ((c - 1) as f32)) / (c as f32)).max(8.0);
+        LayoutFrame {
+            node,
+            clip_id,
+            visual_clip_id: clip_id,
+            kind: ScopeKind::UniformGrid,
+            bounds,
+            cursor: Vec2::new(bounds.x, bounds.y),
+            dir: Direction::Horizontal,
+            spacing,
+            max_cross: cell_h,
+            max_extent: Vec2::new(bounds.x, bounds.y),
+            clip,
+            scroll_delta_y: 0.0,
+            auto_seq: 0,
+            grid_cols: c,
+            grid_col: 0,
+            grid_cell_w: cell_w,
+            grid_cell_h: cell_h,
+        }
+    }
+
+    /// Remaining available rectangle inside this scope (Frame-1 fallback / estimate).
+    pub(crate) fn available(&self) -> Rect {
+        Rect::new(
+            self.cursor.x,
+            self.cursor.y,
+            (self.bounds.right() - self.cursor.x).max(0.0),
+            (self.bounds.bottom() - self.cursor.y).max(0.0),
+        )
+    }
+
+    /// Advances the fallback cursor for a `(w, h)` rectangle.
+    pub(crate) fn advance_fallback(&mut self, w: f32, h: f32) -> Rect {
+        if self.grid_cols > 0 {
+            let r = Rect::new(
+                self.cursor.x,
+                self.cursor.y,
+                self.grid_cell_w,
+                self.grid_cell_h,
+            );
+            self.max_extent.x = self.max_extent.x.max(r.right());
+            self.max_extent.y = self.max_extent.y.max(r.bottom());
+            self.grid_col += 1;
+            if self.grid_col >= self.grid_cols {
+                self.grid_col = 0;
+                self.cursor.x = self.bounds.x;
+                self.cursor.y += self.grid_cell_h + self.spacing;
+            } else {
+                self.cursor.x += self.grid_cell_w + self.spacing;
+            }
+            return r;
+        }
+
+        let r = Rect::new(self.cursor.x, self.cursor.y, w.max(0.0), h.max(0.0));
+        self.max_extent.x = self.max_extent.x.max(r.right());
+        self.max_extent.y = self.max_extent.y.max(r.bottom());
+        match self.dir {
+            Direction::Vertical => {
+                self.cursor.y += h + self.spacing;
+                self.max_cross = self.max_cross.max(w);
+            }
+            Direction::Horizontal => {
+                self.cursor.x += w + self.spacing;
+                self.max_cross = self.max_cross.max(h);
+            }
+        }
+        r
+    }
+
+    pub(crate) fn add_space_fallback(&mut self, px: f32) {
+        match self.dir {
+            Direction::Vertical => self.cursor.y += px,
+            Direction::Horizontal => self.cursor.x += px,
+        }
+    }
+}
+
+/// Estimates text advance width in logical pixels (uses `font::TextLayout` when exact fonts
+/// are supplied, or a clean ASCII/CJK width heuristic otherwise).
+pub(crate) fn estimate_text_width(text: &str, font_size: f32) -> f32 {
+    let mut w = 0.0f32;
+    for ch in text.chars() {
+        let adv = if ch == ' ' {
+            0.30
+        } else if ch.is_ascii() {
+            match ch {
+                'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' => 0.30,
+                'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' => 0.38,
+                'm' | 'w' | 'M' | 'W' => 0.80,
+                _ if ch.is_ascii_uppercase() => 0.64,
+                _ => 0.54,
+            }
+        } else {
+            1.0
+        };
+        w += adv * font_size;
+    }
+    w
+}
+
+/// Wraps `text` into lines fitting within `max_w` using `measure_w(s)` (supporting Latin word
+/// boundaries and CJK character wrapping).
+pub(crate) fn wrap_text_lines<F: Fn(&str) -> f32>(
+    text: &str,
+    max_w: f32,
+    measure_w: F,
+) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for para in text.split('\n') {
+        if para.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        let mut word = String::new();
+        for ch in para.chars() {
+            let is_cjk = !ch.is_ascii() && !ch.is_whitespace();
+            if ch.is_whitespace() || is_cjk {
+                if !word.is_empty() {
+                    let cand = if cur.is_empty() {
+                        word.clone()
+                    } else {
+                        format!("{} {}", cur, word)
+                    };
+                    if !cur.is_empty() && measure_w(&cand) > max_w {
+                        lines.push(cur);
+                        cur = word;
+                    } else {
+                        cur = cand;
+                    }
+                    word = String::new();
+                }
+                if is_cjk {
+                    let mut cand = cur.clone();
+                    cand.push(ch);
+                    if !cur.is_empty() && measure_w(&cand) > max_w {
+                        lines.push(cur);
+                        cur = ch.to_string();
+                    } else {
+                        cur = cand;
+                    }
+                }
+            } else {
+                word.push(ch);
+            }
+        }
+        if !word.is_empty() {
+            let cand = if cur.is_empty() {
+                word.clone()
+            } else {
+                format!("{} {}", cur, word)
+            };
+            if !cur.is_empty() && measure_w(&cand) > max_w {
+                lines.push(cur);
+                cur = word;
+            } else {
+                cur = cand;
+            }
+        }
+        lines.push(cur);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_text_lines_handles_words_newlines_and_cjk() {
+        let lines = wrap_text_lines("Hello world\n你好世界测试", 40.0, |s| {
+            (s.chars().count() as f32) * 10.0
+        });
+        assert_eq!(lines[0], "Hello");
+        assert_eq!(lines[1], "world");
+        assert_eq!(lines[2], "你好世界");
+        assert_eq!(lines[3], "测试");
+    }
+}

@@ -62,14 +62,26 @@ pub enum Key {
     Home,
     /// End key (jump to end).
     End,
+    /// Page Up key.
+    PageUp,
+    /// Page Down key.
+    PageDown,
     /// `A` key (used with `command()` for Select All).
     A,
     /// `C` key (used with `command()` for Copy).
     C,
+    /// `F` key (e.g. Find shortcut).
+    F,
+    /// `S` key (e.g. Save shortcut).
+    S,
     /// `V` key (used with `command()` for Paste).
     V,
     /// `X` key (used with `command()` for Cut).
     X,
+    /// `Y` key (e.g. Redo shortcut).
+    Y,
+    /// `Z` key (e.g. Undo shortcut).
+    Z,
 }
 
 /// Recommended OS mouse cursor icon reported by [`crate::Context::cursor_icon`].
@@ -344,8 +356,12 @@ impl InputState {
                         window::KeyCode::ArrowDown => Some(Key::ArrowDown),
                         window::KeyCode::KeyA => Some(Key::A),
                         window::KeyCode::KeyC => Some(Key::C),
+                        window::KeyCode::KeyF => Some(Key::F),
+                        window::KeyCode::KeyS => Some(Key::S),
                         window::KeyCode::KeyV => Some(Key::V),
                         window::KeyCode::KeyX => Some(Key::X),
+                        window::KeyCode::KeyY => Some(Key::Y),
+                        window::KeyCode::KeyZ => Some(Key::Z),
                         _ => None,
                     };
                     if let Some(k) = mapped {

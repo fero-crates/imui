@@ -49,6 +49,24 @@ impl Padding {
             left,
         }
     }
+
+    /// Converts pixel [`Padding`] into [`layout::Edges<layout::LengthPercentage>`].
+    #[inline]
+    pub const fn to_edges(self) -> layout::Edges<layout::LengthPercentage> {
+        layout::Edges::new(
+            layout::lp_px(self.top),
+            layout::lp_px(self.right),
+            layout::lp_px(self.bottom),
+            layout::lp_px(self.left),
+        )
+    }
+}
+
+impl From<Padding> for layout::Edges<layout::LengthPercentage> {
+    #[inline]
+    fn from(p: Padding) -> layout::Edges<layout::LengthPercentage> {
+        p.to_edges()
+    }
 }
 
 /// Semantic color palette powering every widget in [`Theme`].

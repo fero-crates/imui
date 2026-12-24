@@ -1,93 +1,50 @@
-//! Cross-frame persistent UI memory (animations, scroll offsets, window geometry, text cursors,
-//! active/focused widget tracking, and deferred popup overlays).
+//! Cross-frame persistent UI memory with automatic stale-entry garbage collection, typed
+//! per-widget state store, Z-ordered floating window tracking, solved widget rectangles, and
+//! solved clip rectangles.
 
-use std::collections::HashMap;
+use std::{any::Any, collections::HashMap};
 
 use canvas::Rect;
-use math::Vec2;
 
-use crate::{id::WidgetId, theme::Theme};
+use crate::id::WidgetId;
 
-/// Persistent state of a floating draggable window.
-#[derive(Clone, Debug)]
-pub(crate) struct WindowMemory {
-    pub(crate) pos: Vec2,
-    pub(crate) size: Vec2,
-    pub(crate) collapsed: bool,
+const DEFAULT_STALE_TTL_FRAMES: u64 = 180;
+const GC_INTERVAL_FRAMES: u64 = 60;
+
+struct StateEntry {
+    value: Box<dyn Any>,
+    last_frame: u64,
 }
 
-/// Persistent state of a single-line or multi-line text edit widget.
-#[derive(Clone, Debug)]
-pub(crate) struct TextEditMemory {
-    pub(crate) cursor: usize,
-    pub(crate) anchor: usize,
-    pub(crate) scroll_x: f32,
-    pub(crate) scroll_y: f32,
-    pub(crate) blink_time: f32,
-}
-
-impl TextEditMemory {
-    #[inline]
-    pub(crate) fn has_selection(&self) -> bool {
-        self.cursor != self.anchor
-    }
-
-    #[inline]
-    pub(crate) fn selection_range(&self) -> (usize, usize) {
-        if self.cursor <= self.anchor {
-            (self.cursor, self.anchor)
-        } else {
-            (self.anchor, self.cursor)
-        }
-    }
-}
-
-/// Deferred overlay popup drawn on top of all panels at the end of the frame.
-#[derive(Clone, Debug)]
-pub(crate) enum Overlay {
-    Tooltip {
-        pos: Vec2,
-        text: String,
-        theme: Theme,
-    },
-    ComboPopup {
-        id: WidgetId,
-        anchor: Rect,
-        options: Vec<String>,
-        selected: usize,
-        open_t: f32,
-        interactive: bool,
-        theme: Theme,
-    },
-    ContextMenu {
-        id: WidgetId,
-        pos: Vec2,
-        items: Vec<String>,
-        open_t: f32,
-        interactive: bool,
-        theme: Theme,
-    },
+struct AnimEntry {
+    value: f32,
+    last_frame: u64,
 }
 
 /// Cross-frame state store owned by [`crate::Context`].
+///
+/// Framework-level interaction state (`hot`, `active`, `focused`, `open_popup`, `window_z_order`,
+/// `rects`, `clips`, `anims`) lives directly on [`Memory`], while all widget-specific persistent
+/// state (both built-in and user-defined) is stored in the generic type-erased `state` map with
+/// automatic idle-entry garbage collection.
 pub(crate) struct Memory {
+    pub(crate) frame_index: u64,
     pub(crate) hot: Option<WidgetId>,
     pub(crate) active: Option<WidgetId>,
     pub(crate) focused: Option<WidgetId>,
     pub(crate) keyboard_focus_visible: bool,
     pub(crate) focused_window: Option<WidgetId>,
+    pub(crate) open_popup: Option<WidgetId>,
     pub(crate) ime_cursor_rect: Option<Rect>,
-    pub(crate) anims: HashMap<u64, f32>,
-    pub(crate) bools: HashMap<u64, bool>,
-    pub(crate) floats: HashMap<u64, f32>,
-    pub(crate) windows: HashMap<u64, WindowMemory>,
-    pub(crate) text_edits: HashMap<u64, TextEditMemory>,
-    pub(crate) open_combo: Option<WidgetId>,
-    pub(crate) combo_selection: HashMap<u64, usize>,
-    pub(crate) open_context_menu: Option<(WidgetId, Vec2)>,
-    pub(crate) context_selection: HashMap<u64, usize>,
+    anims: HashMap<u64, AnimEntry>,
+    state: HashMap<u64, StateEntry>,
     pub(crate) frame_dt: f32,
     pub(crate) pointer_over_ui: bool,
+    pub(crate) prev_rects: HashMap<u64, Rect>,
+    pub(crate) rects: HashMap<u64, Rect>,
+    pub(crate) prev_clips: HashMap<u64, Rect>,
+    pub(crate) clips: HashMap<u64, Rect>,
+    pub(crate) window_z_order: Vec<WidgetId>,
     pub(crate) prev_window_rects: Vec<(WidgetId, Rect)>,
     pub(crate) window_rects: Vec<(WidgetId, Rect)>,
     pub(crate) prev_focusable_ids: Vec<WidgetId>,
@@ -97,30 +54,29 @@ pub(crate) struct Memory {
     pub(crate) selectable_arrow_activated: Option<WidgetId>,
     pub(crate) prev_modal_active: bool,
     pub(crate) modal_active: bool,
-    pub(crate) overlays: Vec<Overlay>,
     pub(crate) popup_rect: Option<Rect>,
 }
 
 impl Memory {
     pub(crate) fn new() -> Memory {
         Memory {
+            frame_index: 0,
             hot: None,
             active: None,
             focused: None,
             keyboard_focus_visible: false,
             focused_window: None,
+            open_popup: None,
             ime_cursor_rect: None,
             anims: HashMap::new(),
-            bools: HashMap::new(),
-            floats: HashMap::new(),
-            windows: HashMap::new(),
-            text_edits: HashMap::new(),
-            open_combo: None,
-            combo_selection: HashMap::new(),
-            open_context_menu: None,
-            context_selection: HashMap::new(),
+            state: HashMap::new(),
             frame_dt: 1.0 / 60.0,
             pointer_over_ui: false,
+            prev_rects: HashMap::new(),
+            rects: HashMap::new(),
+            prev_clips: HashMap::new(),
+            clips: HashMap::new(),
+            window_z_order: Vec::new(),
             prev_window_rects: Vec::new(),
             window_rects: Vec::new(),
             prev_focusable_ids: Vec::new(),
@@ -130,33 +86,86 @@ impl Memory {
             selectable_arrow_activated: None,
             prev_modal_active: false,
             modal_active: false,
-            overlays: Vec::new(),
             popup_rect: None,
         }
     }
 
     pub(crate) fn begin_frame(&mut self, dt: f32) {
+        self.frame_index += 1;
         self.frame_dt = dt.clamp(0.0005, 0.1);
         self.hot = None;
         self.pointer_over_ui = false;
         self.ime_cursor_rect = None;
+        self.prev_rects = std::mem::take(&mut self.rects);
+        self.prev_clips = std::mem::take(&mut self.clips);
         self.prev_window_rects = std::mem::take(&mut self.window_rects);
         self.prev_focusable_ids = std::mem::take(&mut self.focusable_ids);
         self.prev_selectable_ids = std::mem::take(&mut self.selectable_ids);
         self.selectable_arrow_activated = None;
         self.prev_modal_active = self.modal_active;
         self.modal_active = false;
-        self.overlays.clear();
+
+        if self.frame_index % GC_INTERVAL_FRAMES == 0 {
+            self.gc_stale(DEFAULT_STALE_TTL_FRAMES);
+        }
+    }
+
+    /// Removes persistent `state` and `anims` entries untouched for more than `max_idle_frames`.
+    pub(crate) fn gc_stale(&mut self, max_idle_frames: u64) -> usize {
+        let now = self.frame_index;
+        let before = self.state.len() + self.anims.len();
+        self.state
+            .retain(|_, entry| now.saturating_sub(entry.last_frame) <= max_idle_frames);
+        self.anims
+            .retain(|_, entry| now.saturating_sub(entry.last_frame) <= max_idle_frames);
+        let after = self.state.len() + self.anims.len();
+        before.saturating_sub(after)
+    }
+
+    /// Ensures `win_id` is tracked in `window_z_order` (appended on top if new).
+    pub(crate) fn ensure_window_in_z_order(&mut self, win_id: WidgetId) {
+        if !self.window_z_order.contains(&win_id) {
+            self.window_z_order.push(win_id);
+        }
+    }
+
+    /// Brings `win_id` to the topmost visual & hit-test Z-order position.
+    pub(crate) fn bring_window_to_front(&mut self, win_id: WidgetId) {
+        if let Some(pos) = self.window_z_order.iter().position(|&id| id == win_id) {
+            let last = self.window_z_order.len() - 1;
+            if pos != last {
+                self.window_z_order.remove(pos);
+                self.window_z_order.push(win_id);
+            }
+        } else {
+            self.window_z_order.push(win_id);
+        }
+    }
+
+    /// Returns the Z-order rank of `win_id` (higher is closer to the front).
+    #[inline]
+    pub(crate) fn window_z_rank(&self, win_id: WidgetId) -> usize {
+        self.window_z_order
+            .iter()
+            .position(|&id| id == win_id)
+            .unwrap_or(0)
     }
 
     /// Exponentially approaches `target` at `speed` (smooth frame-rate independent easing).
     /// When `speed <= 0.0`, snaps immediately to `target`.
     pub(crate) fn animate(&mut self, key: u64, target: f32, speed: f32) -> f32 {
+        let now = self.frame_index;
         if speed <= 0.0 {
-            self.anims.insert(key, target);
+            self.anims.insert(
+                key,
+                AnimEntry {
+                    value: target,
+                    last_frame: now,
+                },
+            );
             return target;
         }
-        let cur = *self.anims.get(&key).unwrap_or(&target);
+        let cur = self.anims.get(&key).map_or(target, |e| e.value);
         let alpha = 1.0 - (-speed * self.frame_dt).exp();
         let next = cur + (target - cur) * alpha.clamp(0.0, 1.0);
         let snapped = if (next - target).abs() < 0.002 {
@@ -164,7 +173,13 @@ impl Memory {
         } else {
             next
         };
-        self.anims.insert(key, snapped);
+        self.anims.insert(
+            key,
+            AnimEntry {
+                value: snapped,
+                last_frame: now,
+            },
+        );
         snapped
     }
 
@@ -178,12 +193,19 @@ impl Memory {
         duration_secs: f32,
         speed_mult: f32,
     ) -> f32 {
+        let now = self.frame_index;
         let t = target.clamp(0.0, 1.0);
         if duration_secs <= 0.0 || speed_mult <= 0.0 {
-            self.anims.insert(key, t);
+            self.anims.insert(
+                key,
+                AnimEntry {
+                    value: t,
+                    last_frame: now,
+                },
+            );
             return t;
         }
-        let cur = *self.anims.get(&key).unwrap_or(&0.0);
+        let cur = self.anims.get(&key).map_or(0.0, |e| e.value);
         let step = (self.frame_dt * speed_mult) / duration_secs;
         let next = if cur < t {
             (cur + step).min(t)
@@ -192,71 +214,153 @@ impl Memory {
         } else {
             t
         };
-        self.anims.insert(key, next);
+        self.anims.insert(
+            key,
+            AnimEntry {
+                value: next,
+                last_frame: now,
+            },
+        );
         next
     }
 
-    pub(crate) fn get_bool(&self, id: WidgetId, default_val: bool) -> bool {
-        *self.bools.get(&id.0).unwrap_or(&default_val)
+    /// Returns a mutable reference to typed persistent state for `id`, initializing it via `init`
+    /// if absent or if a different type was previously stored under `id`.
+    pub(crate) fn state_mut<T: 'static, F: FnOnce() -> T>(
+        &mut self,
+        id: WidgetId,
+        init: F,
+    ) -> &mut T {
+        let now = self.frame_index;
+        let needs_init = self
+            .state
+            .get(&id.0)
+            .map_or(true, |entry| !entry.value.is::<T>());
+        if needs_init {
+            self.state.insert(
+                id.0,
+                StateEntry {
+                    value: Box::new(init()),
+                    last_frame: now,
+                },
+            );
+        }
+        let entry = self.state.get_mut(&id.0).unwrap();
+        entry.last_frame = now;
+        entry.value.downcast_mut::<T>().unwrap()
     }
 
+    /// Reads a `Copy` persistent value stored under `id` and refreshes its GC timestamp,
+    /// returning `default_val` if absent.
+    pub(crate) fn get_state<T: Copy + 'static>(&mut self, id: WidgetId, default_val: T) -> T {
+        let now = self.frame_index;
+        if let Some(entry) = self.state.get_mut(&id.0) {
+            if let Some(&val) = entry.value.downcast_ref::<T>() {
+                entry.last_frame = now;
+                return val;
+            }
+        }
+        default_val
+    }
+
+    /// Stores a typed persistent value under `id`.
+    pub(crate) fn set_state<T: 'static>(&mut self, id: WidgetId, val: T) {
+        self.state.insert(
+            id.0,
+            StateEntry {
+                value: Box::new(val),
+                last_frame: self.frame_index,
+            },
+        );
+    }
+
+    /// Removes and returns a typed persistent value stored under `id`, if present and of type `T`.
+    pub(crate) fn take_state<T: 'static>(&mut self, id: WidgetId) -> Option<T> {
+        let matches = self
+            .state
+            .get(&id.0)
+            .is_some_and(|entry| entry.value.is::<T>());
+        if !matches {
+            return None;
+        }
+        self.state
+            .remove(&id.0)
+            .and_then(|entry| entry.value.downcast::<T>().ok())
+            .map(|b| *b)
+    }
+
+    #[inline]
+    pub(crate) fn get_bool(&mut self, id: WidgetId, default_val: bool) -> bool {
+        self.get_state(id, default_val)
+    }
+
+    #[inline]
     pub(crate) fn set_bool(&mut self, id: WidgetId, val: bool) {
-        self.bools.insert(id.0, val);
+        self.set_state(id, val);
     }
 
-    pub(crate) fn get_float(&self, id: WidgetId, default_val: f32) -> f32 {
-        *self.floats.get(&id.0).unwrap_or(&default_val)
+    #[inline]
+    pub(crate) fn get_float(&mut self, id: WidgetId, default_val: f32) -> f32 {
+        self.get_state(id, default_val)
     }
 
+    #[inline]
     pub(crate) fn set_float(&mut self, id: WidgetId, val: f32) {
-        self.floats.insert(id.0, val);
+        self.set_state(id, val);
     }
+}
 
-    pub(crate) fn get_or_init_window(
-        &mut self,
-        id: WidgetId,
-        default_pos: Vec2,
-        default_size: Vec2,
-    ) -> WindowMemory {
-        if let Some(w) = self.windows.get(&id.0) {
-            return w.clone();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_gc_evicts_stale_state_and_keeps_active() {
+        let mut mem = Memory::new();
+        let stale_id = WidgetId::new("stale");
+        let active_id = WidgetId::new("active");
+
+        mem.begin_frame(1.0 / 60.0);
+        mem.set_state(stale_id, 42u32);
+        mem.set_state(active_id, 99u32);
+        let _ = mem.animate(stale_id.0, 1.0, 0.0);
+        let _ = mem.animate(active_id.0, 1.0, 0.0);
+
+        for _ in 0..20 {
+            mem.begin_frame(1.0 / 60.0);
+            let v = mem.get_state(active_id, 0u32);
+            assert_eq!(v, 99);
+            let _ = mem.animate(active_id.0, 1.0, 0.0);
         }
-        let wm = WindowMemory {
-            pos: default_pos,
-            size: default_size,
-            collapsed: false,
-        };
-        self.windows.insert(id.0, wm.clone());
-        wm
+
+        let removed = mem.gc_stale(5);
+        assert_eq!(removed, 2); // stale state + stale anim
+        assert_eq!(mem.get_state(stale_id, 0u32), 0);
+        assert_eq!(mem.get_state(active_id, 0u32), 99);
     }
 
-    pub(crate) fn get_or_init_text_edit(
-        &mut self,
-        id: WidgetId,
-        char_len: usize,
-    ) -> TextEditMemory {
-        if let Some(te) = self.text_edits.get(&id.0) {
-            let mut copy = te.clone();
-            if copy.cursor > char_len {
-                copy.cursor = char_len;
-            }
-            if copy.anchor > char_len {
-                copy.anchor = char_len;
-            }
-            return copy;
-        }
-        let te = TextEditMemory {
-            cursor: char_len,
-            anchor: char_len,
-            scroll_x: 0.0,
-            scroll_y: 0.0,
-            blink_time: 0.0,
-        };
-        self.text_edits.insert(id.0, te.clone());
-        te
+    #[test]
+    fn memory_state_type_replacement_is_safe() {
+        let mut mem = Memory::new();
+        let id = WidgetId::new("poly");
+        mem.set_state(id, 123u32);
+        assert_eq!(mem.get_state(id, 0u32), 123);
+        // Requesting a different type safely re-initializes instead of panicking
+        let s = mem.state_mut(id, || "hello".to_string());
+        assert_eq!(s.as_str(), "hello");
     }
 
-    pub(crate) fn set_text_edit(&mut self, id: WidgetId, te: TextEditMemory) {
-        self.text_edits.insert(id.0, te);
+    #[test]
+    fn memory_window_z_order_bring_to_front() {
+        let mut mem = Memory::new();
+        let a = WidgetId::new("win_a");
+        let b = WidgetId::new("win_b");
+        let c = WidgetId::new("win_c");
+        mem.ensure_window_in_z_order(a);
+        mem.ensure_window_in_z_order(b);
+        mem.ensure_window_in_z_order(c);
+        assert!(mem.window_z_rank(a) < mem.window_z_rank(c));
+        mem.bring_window_to_front(a);
+        assert!(mem.window_z_rank(a) > mem.window_z_rank(c));
     }
 }

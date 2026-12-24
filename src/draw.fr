@@ -1,0 +1,324 @@
+//! Lightweight deferred paint queue and top-layer overlay queue executed during Phase 3
+//! (Backfill & Paint) using exact screen-space [`Rect`]s solved by [`layout::LayoutTree`].
+
+use canvas::{Canvas, Rect};
+use layout::NodeId;
+use math::Vec2;
+
+use crate::{
+    input::{CursorIcon, InputState},
+    layout_bridge::{ClipEntry, ClipKind},
+    memory::Memory,
+    painter::StylePainter,
+};
+
+// ---------------------------------------------------------------------------
+// Standard Deferred Paint Queue
+// ---------------------------------------------------------------------------
+
+/// Execution context supplied to deferred paint closures during Phase 3.
+pub(crate) struct PaintCtx<'a> {
+    pub(crate) canvas: &'a mut Canvas,
+    pub(crate) painter: &'a dyn StylePainter,
+    abs_rects: &'a [Rect],
+    measure: &'a dyn Fn(&str, f32, u32) -> f32,
+}
+
+impl<'a> PaintCtx<'a> {
+    /// Returns the exact solved screen-space [`Rect`] of `node`.
+    #[inline]
+    pub(crate) fn rect(&self, node: NodeId) -> Rect {
+        self.abs_rects
+            .get(node.index())
+            .copied()
+            .unwrap_or_else(|| Rect::new(0.0, 0.0, 0.0, 0.0))
+    }
+
+    /// Measures text advance width in logical pixels using the active font collection or heuristic.
+    #[inline]
+    pub(crate) fn measure_text(&self, text: &str, font_size: f32, font_id: u32) -> f32 {
+        (self.measure)(text, font_size, font_id)
+    }
+}
+
+/// Object-safe deferred paint callback executed once during Phase 3.
+pub(crate) trait DrawCallable {
+    fn call(&mut self, ctx: &mut PaintCtx<'_>);
+}
+
+struct OnceDraw<F>(Option<F>);
+
+impl<F: FnOnce(&mut PaintCtx<'_>)> DrawCallable for OnceDraw<F> {
+    fn call(&mut self, ctx: &mut PaintCtx<'_>) {
+        if let Some(f) = self.0.take() {
+            f(ctx);
+        }
+    }
+}
+
+/// A single deferred draw callback paired with its active clip entry ID.
+pub(crate) struct DrawOp {
+    pub(crate) clip_id: usize,
+    paint: Box<dyn DrawCallable>,
+}
+
+impl DrawOp {
+    #[inline]
+    pub(crate) fn new<F>(clip_id: usize, paint: F) -> DrawOp
+    where
+        F: FnOnce(&mut PaintCtx<'_>) + 'static,
+    {
+        DrawOp {
+            clip_id,
+            paint: Box::new(OnceDraw(Some(paint))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-Layer Overlay Queue (Tooltips, Dropdowns, Context Menus, User Overlays)
+// ---------------------------------------------------------------------------
+
+/// Execution context supplied to top-layer overlay callbacks at the end of the frame.
+pub(crate) struct OverlayCtx<'a> {
+    pub(crate) canvas: &'a mut Canvas,
+    pub(crate) painter: &'a dyn StylePainter,
+    pub(crate) input: &'a InputState,
+    pub(crate) memory: &'a mut Memory,
+    pub(crate) cursor: &'a mut CursorIcon,
+    pub(crate) viewport: Vec2,
+    abs_rects: &'a [Rect],
+    measure: &'a dyn Fn(&str, f32, u32) -> f32,
+}
+
+impl<'a> OverlayCtx<'a> {
+    /// Returns the exact solved screen-space [`Rect`] of `node`.
+    #[inline]
+    pub(crate) fn rect(&self, node: NodeId) -> Rect {
+        self.abs_rects
+            .get(node.index())
+            .copied()
+            .unwrap_or_else(|| Rect::new(0.0, 0.0, 0.0, 0.0))
+    }
+
+    /// Measures text advance width in logical pixels using the active font collection or heuristic.
+    #[inline]
+    pub(crate) fn measure_text(&self, text: &str, font_size: f32, font_id: u32) -> f32 {
+        (self.measure)(text, font_size, font_id)
+    }
+
+    /// Registers `rect` as an active popup blocking underlying widgets from receiving clicks.
+    #[inline]
+    pub(crate) fn register_popup_rect(&mut self, rect: Rect) {
+        self.memory.popup_rect = Some(rect);
+        if rect.contains(self.input.mouse_pos) {
+            self.memory.pointer_over_ui = true;
+        }
+    }
+}
+
+/// Object-safe top-layer overlay callback executed once at the end of a frame.
+pub(crate) trait OverlayCallable {
+    fn call(&mut self, ctx: &mut OverlayCtx<'_>);
+}
+
+struct OnceOverlay<F>(Option<F>);
+
+impl<F: FnOnce(&mut OverlayCtx<'_>)> OverlayCallable for OnceOverlay<F> {
+    fn call(&mut self, ctx: &mut OverlayCtx<'_>) {
+        if let Some(f) = self.0.take() {
+            f(ctx);
+        }
+    }
+}
+
+/// A single deferred top-layer overlay callback.
+pub(crate) struct OverlayOp {
+    run: Box<dyn OverlayCallable>,
+}
+
+impl OverlayOp {
+    #[inline]
+    pub(crate) fn new<F>(run: F) -> OverlayOp
+    where
+        F: FnOnce(&mut OverlayCtx<'_>) + 'static,
+    {
+        OverlayOp {
+            run: Box::new(OnceOverlay(Some(run))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clip Resolution & Queue Execution
+// ---------------------------------------------------------------------------
+
+/// Resolves all [`ClipEntry`] records to concrete screen-space [`Rect`]s after layout solve,
+/// backfilling any entries with a `backfill_id` into `memory.clips`.
+pub(crate) fn resolve_clips(
+    clips: &[ClipEntry],
+    abs_rects: &[Rect],
+    memory: Option<&mut Memory>,
+) -> Vec<Rect> {
+    let mut out = Vec::with_capacity(clips.len());
+    let mut mem = memory;
+    for entry in clips {
+        let base = match entry.kind {
+            ClipKind::Fixed(r) => r,
+            ClipKind::Node(n) => abs_rects
+                .get(n.index())
+                .copied()
+                .unwrap_or_else(|| Rect::new(0.0, 0.0, 0.0, 0.0)),
+            ClipKind::ScrollVisual {
+                node,
+                top_bleed,
+                bot_bleed,
+            } => {
+                let nr = abs_rects
+                    .get(node.index())
+                    .copied()
+                    .unwrap_or_else(|| Rect::new(0.0, 0.0, 0.0, 0.0));
+                let px = entry
+                    .parent
+                    .and_then(|pi| out.get(pi).copied())
+                    .unwrap_or(nr);
+                Rect::new(
+                    px.x,
+                    nr.y - top_bleed,
+                    px.width,
+                    nr.height + top_bleed + bot_bleed,
+                )
+            }
+        };
+        let resolved = entry.parent.map_or(base, |pi| {
+            out.get(pi).copied().map_or(base, |pr| pr.intersect(base))
+        });
+        if let (Some(bid), Some(m)) = (entry.backfill_id, mem.as_deref_mut()) {
+            m.clips.insert(bid.0, resolved);
+        }
+        out.push(resolved);
+    }
+    out
+}
+
+/// Drains and executes all queued [`DrawOp`]s in exact painter's order, managing clip changes
+/// cleanly without unbalanced `save`/`restore` pairs.
+pub(crate) fn paint_draw_list<M>(
+    canvas: &mut Canvas,
+    painter: &dyn StylePainter,
+    ops: &mut Vec<DrawOp>,
+    abs_rects: &[Rect],
+    clip_rects: &[Rect],
+    measure_text: M,
+) where
+    M: Fn(&str, f32, u32) -> f32,
+{
+    if ops.is_empty() {
+        return;
+    }
+
+    let mut active_clip: Option<usize> = None;
+    for mut op in ops.drain(..) {
+        if active_clip != Some(op.clip_id) {
+            if active_clip.is_some() {
+                canvas.restore();
+            }
+            canvas.save();
+            if let Some(&cr) = clip_rects.get(op.clip_id) {
+                canvas.clip_rect(cr);
+            }
+            active_clip = Some(op.clip_id);
+        }
+        let mut ctx = PaintCtx {
+            canvas: &mut *canvas,
+            painter,
+            abs_rects,
+            measure: &measure_text,
+        };
+        op.paint.call(&mut ctx);
+    }
+
+    if active_clip.is_some() {
+        canvas.restore();
+    }
+}
+
+/// Drains and executes all queued top-layer [`OverlayOp`]s above all panels and windows.
+pub(crate) fn flush_overlay_list<M>(
+    ops: &mut Vec<OverlayOp>,
+    ctx_params: OverlayFlushParams<'_, M>,
+) where
+    M: Fn(&str, f32, u32) -> f32,
+{
+    if ops.is_empty() {
+        return;
+    }
+    let canvas = ctx_params.canvas;
+    canvas.save();
+    canvas.clip_rect(Rect::new(
+        0.0,
+        0.0,
+        ctx_params.viewport.x,
+        ctx_params.viewport.y,
+    ));
+
+    for mut op in ops.drain(..) {
+        let mut ctx = OverlayCtx {
+            canvas: &mut *canvas,
+            painter: ctx_params.painter,
+            input: ctx_params.input,
+            memory: &mut *ctx_params.memory,
+            cursor: &mut *ctx_params.cursor,
+            viewport: ctx_params.viewport,
+            abs_rects: ctx_params.abs_rects,
+            measure: &ctx_params.measure_text,
+        };
+        op.run.call(&mut ctx);
+    }
+
+    canvas.restore();
+}
+
+/// Parameter bundle for [`flush_overlay_list`].
+pub(crate) struct OverlayFlushParams<'a, M> {
+    pub(crate) canvas: &'a mut Canvas,
+    pub(crate) painter: &'a dyn StylePainter,
+    pub(crate) input: &'a InputState,
+    pub(crate) memory: &'a mut Memory,
+    pub(crate) cursor: &'a mut CursorIcon,
+    pub(crate) viewport: Vec2,
+    pub(crate) abs_rects: &'a [Rect],
+    pub(crate) measure_text: M,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::WidgetId;
+
+    #[test]
+    fn resolve_clips_intersects_hierarchy_and_backfills_memory() {
+        let mut mem = Memory::new();
+        let bid = WidgetId::new("inner_clip");
+        let clips = vec![
+            ClipEntry {
+                parent: None,
+                kind: ClipKind::Fixed(Rect::new(0.0, 0.0, 400.0, 300.0)),
+                backfill_id: None,
+            },
+            ClipEntry {
+                parent: Some(0),
+                kind: ClipKind::Fixed(Rect::new(50.0, 50.0, 200.0, 200.0)),
+                backfill_id: None,
+            },
+            ClipEntry {
+                parent: Some(1),
+                kind: ClipKind::Fixed(Rect::new(150.0, 100.0, 200.0, 200.0)),
+                backfill_id: Some(bid),
+            },
+        ];
+        let resolved = resolve_clips(&clips, &[], Some(&mut mem));
+        assert_eq!(resolved[2], Rect::new(150.0, 100.0, 100.0, 150.0));
+        assert_eq!(mem.clips.get(&bid.0).copied(), Some(resolved[2]));
+    }
+}

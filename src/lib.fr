@@ -1,6 +1,6 @@
-//! Modern, deeply customizable immediate-mode UI library for Fero games and tools — built on
-//! [`canvas`] with cross-frame memory, smooth animations, flexible layouts, and a pluggable
-//! [`StylePainter`] trait.
+//! Modern, deeply customizable immediate-mode UI library for Fero games and tools — powered by
+//! [`layout`] (CSS Flexbox, Grid, and Block in a single-frame build → solve → paint pipeline) and
+//! [`canvas`], with cross-frame memory, smooth animations, and a pluggable [`StylePainter`] trait.
 //!
 //! # Three-Tier Customization
 //! 1. **Declarative [`Theme`] Tokens**: Customize [`Palette`] and [`Metrics`], switch built-in
@@ -30,9 +30,12 @@
 //!             ui.slider("Master Volume", &mut volume, 0.0, 1.0);
 //!             ui.toggle("VSync", &mut vsync);
 //!             ui.text_input("player_name", "Enter name...", &mut name);
-//!             if ui.primary_button("Apply").clicked {
-//!                 // apply settings
-//!             }
+//!             ui.row(|ui| {
+//!                 ui.spacer();
+//!                 if ui.primary_button("Apply").clicked {
+//!                     // apply settings
+//!                 }
+//!             });
 //!         },
 //!     );
 //! });
@@ -47,29 +50,47 @@
 
 #![deny(missing_docs)]
 
+mod containers;
+mod context;
 mod data_widgets;
+mod draw;
 mod id;
 mod input;
-mod layout;
+mod layout_bridge;
 mod memory;
 mod painter;
 mod text_edit;
 mod theme;
 mod ui;
+mod widgets;
 
 pub use canvas::{Color, ImageId, Rect};
+pub use context::{Context, Response};
 pub use data_widgets::TableColumn;
 pub use id::WidgetId;
 pub use input::{CursorIcon, InputState, Key, Modifiers, MouseButton};
+pub use layout::{
+    AlignContent, AlignItems, AlignSelf, BoxSizing, Dimension, Display, Edges, FlexDirection,
+    FlexWrap, GridAutoFlow, GridPlacement, GridTemplate, GridTrack, JustifyContent, JustifyItems,
+    JustifySelf, LengthPercentage, LengthPercentageAuto, Line, MaxTrackSizing, MinTrackSizing,
+    Overflow, Position, Style as LayoutStyle, TrackRepeat, TrackSizing, auto, fr, lp_pct, lp_px,
+    lpa_auto, lpa_pct, lpa_px, minmax, pct, px, repeat, track_auto, track_pct, track_px,
+};
 pub use painter::{DefaultPainter, StylePainter, TextInputView};
 pub use theme::{ButtonKind, Easing, Metrics, Padding, Palette, Theme, WidgetState};
-pub use ui::{Context, Response, Ui};
+pub use ui::Ui;
 
-/// Curated imports for immediate-mode UI construction, theming, and input handling.
+/// Curated imports for immediate-mode UI construction, Flexbox/Grid layout styling, theming, and
+/// input handling.
 pub mod prelude {
     pub use crate::{
-        ButtonKind, Color, Context, CursorIcon, DefaultPainter, Easing, ImageId, InputState, Key,
-        Metrics, Modifiers, MouseButton, Padding, Palette, Rect, Response, StylePainter,
-        TableColumn, TextInputView, Theme, Ui, WidgetId, WidgetState,
+        AlignContent, AlignItems, AlignSelf, ButtonKind, Color, Context, CursorIcon,
+        DefaultPainter, Dimension, Display, Easing, Edges, FlexDirection, FlexWrap, GridAutoFlow,
+        GridPlacement, GridTemplate, GridTrack, ImageId, InputState, JustifyContent, JustifyItems,
+        JustifySelf, Key, LayoutStyle, LengthPercentage, LengthPercentageAuto, Line,
+        MaxTrackSizing, Metrics, MinTrackSizing, Modifiers, MouseButton, Overflow, Padding,
+        Palette, Position, Rect, Response, StylePainter, TableColumn, TextInputView, Theme,
+        TrackRepeat, TrackSizing, Ui, WidgetId, WidgetState, auto, fr, lp_pct, lp_px, lpa_auto,
+        lpa_pct, lpa_px, minmax, pct, px, repeat, track_auto, track_pct, track_px,
     };
 }

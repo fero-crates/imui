@@ -4,11 +4,47 @@
 use canvas::{Paint, Rect, TextAlign, TextBaseline};
 
 use crate::{
+    context::Response,
     input::{CursorIcon, Key},
-    memory::TextEditMemory,
     painter::TextInputView,
-    ui::{Response, Ui},
+    ui::Ui,
 };
+
+/// Persistent cross-frame state for a single-line or multi-line text edit widget.
+#[derive(Clone, Debug)]
+struct TextEditMemory {
+    cursor: usize,
+    anchor: usize,
+    scroll_x: f32,
+    scroll_y: f32,
+    blink_time: f32,
+}
+
+impl TextEditMemory {
+    fn new(char_len: usize) -> TextEditMemory {
+        TextEditMemory {
+            cursor: char_len,
+            anchor: char_len,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            blink_time: 0.0,
+        }
+    }
+
+    #[inline]
+    fn has_selection(&self) -> bool {
+        self.cursor != self.anchor
+    }
+
+    #[inline]
+    fn selection_range(&self) -> (usize, usize) {
+        if self.cursor <= self.anchor {
+            (self.cursor, self.anchor)
+        } else {
+            (self.anchor, self.cursor)
+        }
+    }
+}
 
 fn delete_selection(chars: &mut Vec<char>, te: &mut TextEditMemory) -> bool {
     if !te.has_selection() {
@@ -80,16 +116,23 @@ impl<'a> Ui<'a> {
     /// shortcuts (`Ctrl/Cmd + A / C / V / X`).
     pub fn text_input(&mut self, id: &str, placeholder: &str, text: &mut String) -> Response {
         let tid = self.current_id().child("txt").child(id);
-        let theme = self.theme().clone();
+        let theme = self.theme_rc();
         let avail = self.available_rect();
-        let rect = self.allocate_rect(avail.width, theme.metrics.row_height);
+        let h = theme.metrics.row_height;
+        let style = self.full_width_leaf_style(h);
+        let (node, rect) = self.alloc_leaf_widget(Some(tid), style, avail.width, h);
         let (mut resp, mut st) = self.interact_rect(tid, rect, CursorIcon::Text);
         if !st.disabled {
             self.register_focusable(tid);
         }
 
         let chars: Vec<char> = text.chars().collect();
-        let mut te = self.memory.get_or_init_text_edit(tid, chars.len());
+        let mut te = self
+            .memory
+            .state_mut(tid, || TextEditMemory::new(chars.len()))
+            .clone();
+        te.cursor = te.cursor.min(chars.len());
+        te.anchor = te.anchor.min(chars.len());
 
         if st.disabled && self.memory.focused == Some(tid) {
             self.memory.focused = None;
@@ -254,7 +297,6 @@ impl<'a> Ui<'a> {
             }
         }
 
-        // Compose display text (splicing live IME preedit string at the caret if composing)
         let cur_chars: Vec<char> = text.chars().collect();
         let caret_pos = te.cursor.min(cur_chars.len());
         let prefix_str: String = cur_chars[..caret_pos].iter().collect();
@@ -268,9 +310,9 @@ impl<'a> Ui<'a> {
 
         let is_placeholder = composed_display.is_empty() && !focused;
         let shown = if is_placeholder {
-            placeholder
+            placeholder.to_string()
         } else {
-            composed_display.as_str()
+            composed_display.clone()
         };
 
         let fsz = theme.metrics.font_size;
@@ -295,7 +337,8 @@ impl<'a> Ui<'a> {
             }
             te.scroll_x = te.scroll_x.clamp(0.0, (total_w - inner_w).max(0.0));
         }
-        self.memory.set_text_edit(tid, te.clone());
+        let scroll_x = te.scroll_x;
+        self.memory.set_state(tid, te.clone());
 
         let (sel_x0, sel_x1) = if focused && !composing && te.has_selection() {
             let (a, b) = te.selection_range();
@@ -311,37 +354,14 @@ impl<'a> Ui<'a> {
 
         let show_caret = focused && ((te.blink_time * 2.0) as u32 % 2) == 0;
         let caret_opt = if show_caret { Some(caret_raw_x) } else { None };
-        self.painter.paint_text_input(
-            self.canvas,
-            rect,
-            TextInputView {
-                text: shown,
-                is_placeholder,
-                scroll_x: te.scroll_x,
-                caret_x: caret_opt,
-                selection_x: (sel_x0, sel_x1),
-            },
-            st,
-            &theme,
-        );
+        let preedit_underline = if focused && preedit_w > 0.5 {
+            Some((prefix_w, preedit_w))
+        } else {
+            None
+        };
 
-        // Draw crisp IME preedit underline and report caret screen rect for OS candidate window
         if focused {
-            let text_origin_x = rect.x + pad_x - te.scroll_x;
-            if preedit_w > 0.5 {
-                let uy = rect.center().y + fsz * 0.56;
-                self.canvas.save();
-                self.canvas.clip_rect(rect.inset(2.0));
-                self.canvas.draw_line(
-                    text_origin_x + prefix_w,
-                    uy,
-                    text_origin_x + prefix_w + preedit_w,
-                    uy,
-                    theme.palette.accent,
-                    1.6,
-                );
-                self.canvas.restore();
-            }
+            let text_origin_x = rect.x + pad_x - scroll_x;
             self.memory.ime_cursor_rect = Some(Rect::new(
                 (text_origin_x + caret_raw_x).clamp(rect.x, rect.right()),
                 rect.y,
@@ -349,7 +369,41 @@ impl<'a> Ui<'a> {
                 rect.height,
             ));
         }
-        self.maybe_paint_focus_ring(rect, theme.metrics.corner_radius, focused);
+        let focus_ring = self.record_focus_ring(rect, focused);
+        self.paint_node(node, move |ctx, r| {
+            ctx.painter.paint_text_input(
+                ctx.canvas,
+                r,
+                TextInputView {
+                    text: &shown,
+                    is_placeholder,
+                    scroll_x,
+                    caret_x: caret_opt,
+                    selection_x: (sel_x0, sel_x1),
+                },
+                st,
+                &theme,
+            );
+            if let Some((pw, pre_w)) = preedit_underline {
+                let origin_x = r.x + pad_x - scroll_x;
+                let uy = r.center().y + theme.metrics.font_size * 0.56;
+                ctx.canvas.save();
+                ctx.canvas.clip_rect(r.inset(2.0));
+                ctx.canvas.draw_line(
+                    origin_x + pw,
+                    uy,
+                    origin_x + pw + pre_w,
+                    uy,
+                    theme.palette.accent,
+                    1.6,
+                );
+                ctx.canvas.restore();
+            }
+            if focus_ring {
+                ctx.painter
+                    .paint_focus_ring(ctx.canvas, r, theme.metrics.corner_radius, &theme);
+            }
+        });
         resp
     }
 
@@ -364,9 +418,11 @@ impl<'a> Ui<'a> {
         height: f32,
     ) -> Response {
         let tid = self.current_id().child("mtxt").child(id);
-        let theme = self.theme().clone();
+        let theme = self.theme_rc();
         let avail = self.available_rect();
-        let rect = self.allocate_rect(avail.width, height.max(54.0));
+        let box_h = height.max(54.0);
+        let style = self.full_width_leaf_style(box_h);
+        let (node, rect) = self.alloc_leaf_widget(Some(tid), style, avail.width, box_h);
         let (mut resp, mut st) = self.interact_rect(tid, rect, CursorIcon::Text);
         if !st.disabled {
             self.register_focusable(tid);
@@ -379,12 +435,16 @@ impl<'a> Ui<'a> {
         let view_h = (rect.height - pad_y * 2.0).max(line_h);
 
         let chars: Vec<char> = text.chars().collect();
-        let mut te = self.memory.get_or_init_text_edit(tid, chars.len());
+        let mut te = self
+            .memory
+            .state_mut(tid, || TextEditMemory::new(chars.len()))
+            .clone();
+        te.cursor = te.cursor.min(chars.len());
+        te.anchor = te.anchor.min(chars.len());
         let lines = split_line_ranges(&chars);
         let content_h = (lines.len() as f32) * line_h;
         let max_scroll = (content_h - view_h).max(0.0);
 
-        // Mouse wheel scrolling inside multiline box
         let mpos = self.input.mouse_pos;
         if !st.disabled
             && !self.is_blocked_at(mpos)
@@ -399,7 +459,6 @@ impl<'a> Ui<'a> {
             te.anchor = te.cursor;
         }
 
-        // Helper to hit-test mouse position to a char index in `chars`
         let hit_pos = |this: &Ui<'a>, pt_x: f32, pt_y: f32, sy: f32| -> usize {
             let rel_y = (pt_y - (rect.y + pad_y) + sy).max(0.0);
             let li = ((rel_y / line_h) as usize).min(lines.len().saturating_sub(1));
@@ -599,7 +658,6 @@ impl<'a> Ui<'a> {
             }
         }
 
-        // Recompute line ranges after editing and keep caret scrolled into view
         let final_chars: Vec<char> = text.chars().collect();
         let final_lines = split_line_ranges(&final_chars);
         let (caret_line, caret_col) =
@@ -615,140 +673,164 @@ impl<'a> Ui<'a> {
             }
         }
         te.scroll_y = te.scroll_y.clamp(0.0, new_max_scroll);
-        self.memory.set_text_edit(tid, te.clone());
+        let scroll_y = te.scroll_y;
+        self.memory.set_state(tid, te.clone());
 
-        // Paint multiline box
-        let p = &theme.palette;
-        let m = &theme.metrics;
-        let alpha = if st.disabled { 0.45 } else { 1.0 };
-        self.canvas.fill_round_rect(
-            rect,
-            m.corner_radius,
-            Paint::Solid(p.bg_input.mul_alpha(alpha)),
-        );
-        let bcol = if focused {
-            p.border_focus
-        } else if st.hovered {
-            p.border_focus.with_alpha(0.45)
-        } else {
-            p.border
+        let preedit_owned = ime_preedit.unwrap_or_default();
+        if focused {
+            let (ls, le) = final_lines[caret_line];
+            let split_at = (ls + caret_col).min(le);
+            let before: String = final_chars[ls..split_at].iter().collect();
+            let pre_w = self.measure_text_width(&before, fsz)
+                + if preedit_owned.is_empty() {
+                    0.0
+                } else {
+                    self.measure_text_width(&preedit_owned, fsz)
+                };
+            let cx = rect.x + pad_x + pre_w;
+            let ly = rect.y + pad_y + (caret_line as f32) * line_h - scroll_y;
+            self.memory.ime_cursor_rect = Some(Rect::new(
+                cx.clamp(rect.x, rect.right()),
+                ly.clamp(rect.y, rect.bottom() - line_h),
+                2.0,
+                line_h,
+            ));
         }
-        .mul_alpha(alpha);
-        let bw = if focused {
-            (m.border_width + 0.6).max(1.5)
+
+        let sel_range = if focused && !composing && te.has_selection() {
+            Some(te.selection_range())
         } else {
-            m.border_width
+            None
         };
-        self.canvas
-            .stroke_round_rect(rect, m.corner_radius, Paint::Solid(bcol), bw);
+        let show_caret = focused && ((te.blink_time * 2.0) as u32 % 2) == 0;
+        let focus_ring = self.record_focus_ring(rect, focused);
+        let placeholder_owned = placeholder.to_string();
 
-        let preedit_str = ime_preedit.as_deref().unwrap_or("");
-        let (sel_a, sel_b) = te.selection_range();
-        let has_sel = focused && !composing && te.has_selection();
-
-        self.canvas.save();
-        self.canvas.clip_rect(rect.inset(2.0));
-        self.canvas.set_font_id(m.font_id);
-        self.canvas.set_text_align(TextAlign::Left);
-        self.canvas.set_text_baseline(TextBaseline::Middle);
-
-        if final_chars.is_empty() && preedit_str.is_empty() && !focused {
-            self.canvas.draw_text(
-                placeholder,
-                rect.x + pad_x,
-                rect.y + pad_y + line_h * 0.5,
-                fsz,
-                p.text_muted.mul_alpha(alpha),
+        self.paint_node(node, move |ctx, r| {
+            let p = &theme.palette;
+            let m = &theme.metrics;
+            let alpha = if st.disabled { 0.45 } else { 1.0 };
+            ctx.canvas.fill_round_rect(
+                r,
+                m.corner_radius,
+                Paint::Solid(p.bg_input.mul_alpha(alpha)),
             );
-        } else {
-            for (li, &(ls, le)) in final_lines.iter().enumerate() {
-                let ly = rect.y + pad_y + (li as f32) * line_h - te.scroll_y;
-                if ly + line_h < rect.y || ly > rect.bottom() {
-                    continue;
-                }
-                let cy = ly + line_h * 0.5;
+            let bcol = if focused {
+                p.border_focus
+            } else if st.hovered {
+                p.border_focus.with_alpha(0.45)
+            } else {
+                p.border
+            }
+            .mul_alpha(alpha);
+            let bw = if focused {
+                (m.border_width + 0.6).max(1.5)
+            } else {
+                m.border_width
+            };
+            ctx.canvas
+                .stroke_round_rect(r, m.corner_radius, Paint::Solid(bcol), bw);
 
-                // Selection highlight on this line
-                if has_sel && sel_b > ls && sel_a <= le {
-                    let s0 = sel_a.max(ls);
-                    let s1 = sel_b.min(le);
-                    let pre: String = final_chars[ls..s0].iter().collect();
-                    let span: String = final_chars[ls..s1].iter().collect();
-                    let x0 = rect.x + pad_x + self.measure_text_width(&pre, fsz);
-                    let mut x1 = rect.x + pad_x + self.measure_text_width(&span, fsz);
-                    if sel_b > le {
-                        x1 += 6.0;
+            ctx.canvas.save();
+            ctx.canvas.clip_rect(r.inset(2.0));
+            ctx.canvas.set_font_id(m.font_id);
+            ctx.canvas.set_text_align(TextAlign::Left);
+            ctx.canvas.set_text_baseline(TextBaseline::Middle);
+
+            if final_chars.is_empty() && preedit_owned.is_empty() && !focused {
+                ctx.canvas.draw_text(
+                    &placeholder_owned,
+                    r.x + pad_x,
+                    r.y + pad_y + line_h * 0.5,
+                    fsz,
+                    p.text_muted.mul_alpha(alpha),
+                );
+            } else {
+                for (li, &(ls, le)) in final_lines.iter().enumerate() {
+                    let ly = r.y + pad_y + (li as f32) * line_h - scroll_y;
+                    if ly + line_h < r.y || ly > r.bottom() {
+                        continue;
                     }
-                    if x1 > x0 + 0.5 {
-                        self.canvas.fill_round_rect(
-                            Rect::new(x0, ly + 1.0, x1 - x0, line_h - 2.0),
-                            2.0,
-                            Paint::Solid(p.accent.with_alpha(0.32)),
+                    let cy = ly + line_h * 0.5;
+
+                    if let Some((sel_a, sel_b)) = sel_range {
+                        if sel_b > ls && sel_a <= le {
+                            let s0 = sel_a.max(ls);
+                            let s1 = sel_b.min(le);
+                            let pre: String = final_chars[ls..s0].iter().collect();
+                            let span: String = final_chars[ls..s1].iter().collect();
+                            let x0 = r.x + pad_x + ctx.measure_text(&pre, fsz, m.font_id);
+                            let mut x1 = r.x + pad_x + ctx.measure_text(&span, fsz, m.font_id);
+                            if sel_b > le {
+                                x1 += 6.0;
+                            }
+                            if x1 > x0 + 0.5 {
+                                ctx.canvas.fill_round_rect(
+                                    Rect::new(x0, ly + 1.0, x1 - x0, line_h - 2.0),
+                                    2.0,
+                                    Paint::Solid(p.accent.with_alpha(0.32)),
+                                );
+                            }
+                        }
+                    }
+
+                    if focused && li == caret_line && !preedit_owned.is_empty() {
+                        let split_at = (ls + caret_col).min(le);
+                        let before: String = final_chars[ls..split_at].iter().collect();
+                        let after: String = final_chars[split_at..le].iter().collect();
+                        let line_txt = format!("{}{}{}", before, preedit_owned, after);
+                        ctx.canvas.draw_text(
+                            &line_txt,
+                            r.x + pad_x,
+                            cy,
+                            fsz,
+                            p.text.mul_alpha(alpha),
+                        );
+                        let bx = r.x + pad_x + ctx.measure_text(&before, fsz, m.font_id);
+                        let pw = ctx.measure_text(&preedit_owned, fsz, m.font_id);
+                        ctx.canvas.draw_line(
+                            bx,
+                            cy + fsz * 0.56,
+                            bx + pw,
+                            cy + fsz * 0.56,
+                            p.accent,
+                            1.6,
+                        );
+                    } else {
+                        let line_txt: String = final_chars[ls..le].iter().collect();
+                        ctx.canvas.draw_text(
+                            &line_txt,
+                            r.x + pad_x,
+                            cy,
+                            fsz,
+                            p.text.mul_alpha(alpha),
                         );
                     }
                 }
 
-                // Line text (splicing IME preedit if on caret line)
-                if focused && li == caret_line && !preedit_str.is_empty() {
+                if focused && show_caret {
+                    let li = caret_line.min(final_lines.len().saturating_sub(1));
+                    let (ls, le) = final_lines[li];
                     let split_at = (ls + caret_col).min(le);
                     let before: String = final_chars[ls..split_at].iter().collect();
-                    let after: String = final_chars[split_at..le].iter().collect();
-                    let line_txt = format!("{}{}{}", before, preedit_str, after);
-                    self.canvas.draw_text(
-                        &line_txt,
-                        rect.x + pad_x,
-                        cy,
-                        fsz,
-                        p.text.mul_alpha(alpha),
-                    );
-                    let bx = rect.x + pad_x + self.measure_text_width(&before, fsz);
-                    let pw = self.measure_text_width(preedit_str, fsz);
-                    self.canvas.draw_line(
-                        bx,
-                        cy + fsz * 0.56,
-                        bx + pw,
-                        cy + fsz * 0.56,
-                        p.accent,
-                        1.6,
-                    );
-                } else {
-                    let line_txt: String = final_chars[ls..le].iter().collect();
-                    self.canvas.draw_text(
-                        &line_txt,
-                        rect.x + pad_x,
-                        cy,
-                        fsz,
-                        p.text.mul_alpha(alpha),
-                    );
-                }
-            }
-
-            if focused {
-                let (ls, le) = final_lines[caret_line];
-                let split_at = (ls + caret_col).min(le);
-                let before: String = final_chars[ls..split_at].iter().collect();
-                let pre_w = self.measure_text_width(&before, fsz)
-                    + if preedit_str.is_empty() {
-                        0.0
-                    } else {
-                        self.measure_text_width(preedit_str, fsz)
-                    };
-                let cx = rect.x + pad_x + pre_w;
-                let ly = rect.y + pad_y + (caret_line as f32) * line_h - te.scroll_y;
-                if ((te.blink_time * 2.0) as u32 % 2) == 0 {
-                    self.canvas
+                    let pre_w = ctx.measure_text(&before, fsz, m.font_id)
+                        + if preedit_owned.is_empty() {
+                            0.0
+                        } else {
+                            ctx.measure_text(&preedit_owned, fsz, m.font_id)
+                        };
+                    let cx = r.x + pad_x + pre_w;
+                    let ly = r.y + pad_y + (li as f32) * line_h - scroll_y;
+                    ctx.canvas
                         .draw_line(cx, ly + 2.0, cx, ly + line_h - 2.0, p.accent, 1.6);
                 }
-                self.memory.ime_cursor_rect = Some(Rect::new(
-                    cx.clamp(rect.x, rect.right()),
-                    ly.clamp(rect.y, rect.bottom() - line_h),
-                    2.0,
-                    line_h,
-                ));
             }
-        }
-        self.canvas.restore();
-        self.maybe_paint_focus_ring(rect, theme.metrics.corner_radius, focused);
+            ctx.canvas.restore();
+            if focus_ring {
+                ctx.painter
+                    .paint_focus_ring(ctx.canvas, r, m.corner_radius, &theme);
+            }
+        });
         resp
     }
 }

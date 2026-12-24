@@ -1,0 +1,1176 @@
+//! Layout containers, docked panels, Z-ordered floating windows, modals, scroll areas, and
+//! collapsible sections powered by [`layout`].
+
+use canvas::{Color, Paint, Path, Rect, StrokeStyle, TextAlign, TextBaseline};
+use layout::{
+    AlignItems, Display, Edges, FlexDirection, FlexWrap, GridTrack, JustifyContent,
+    LengthPercentageAuto, Position, Size as LayoutSize, Style as LayoutStyle, TrackRepeat,
+    TrackSizing, auto, lp_px, lpa_px, pct, px, repeat,
+};
+use math::Vec2;
+
+use crate::{
+    input::{CursorIcon, Key},
+    layout_bridge::{ClipEntry, ClipKind, Direction, LayoutFrame, NodeMeta, ScopeKind},
+    theme::{Easing, WidgetState},
+    ui::{DrawTarget, Ui},
+};
+
+/// Persistent geometry state of a floating draggable/resizable window.
+#[derive(Clone, Debug)]
+struct WindowMemory {
+    pos: Vec2,
+    size: Vec2,
+    collapsed: bool,
+}
+
+impl<'a> Ui<'a> {
+    // -----------------------------------------------------------------------
+    // Full Flexbox / CSS Grid Layout Containers (powered by `layout`)
+    // -----------------------------------------------------------------------
+
+    /// Opens an arbitrary CSS Flexbox, Grid, or Block layout container configured by `style`.
+    ///
+    /// Children inside `f` are laid out by the `layout` solver in the same frame with zero
+    /// visual lag.
+    ///
+    /// # Examples
+    /// ```fero
+    /// use imui::prelude::*;
+    ///
+    /// let mut ctx = Context::new();
+    /// ctx.run(400.0, 200.0, 1.0 / 60.0, |ui| {
+    ///     ui.flex(
+    ///         LayoutStyle::row()
+    ///             .size_px(400.0, 48.0)
+    ///             .padding_px(8.0)
+    ///             .justify(JustifyContent::SpaceBetween)
+    ///             .align(AlignItems::Center),
+    ///         |ui| {
+    ///             ui.label("Left");
+    ///             ui.primary_button("Right");
+    ///         },
+    ///     );
+    /// });
+    /// ```
+    pub fn flex<F>(&mut self, style: LayoutStyle, f: F)
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        let style = self.apply_next_item_style(style);
+        let dir = if style.display == Display::Flex && style.flex_direction.is_row() {
+            Direction::Horizontal
+        } else {
+            Direction::Vertical
+        };
+        let kind = if style.display == Display::Grid {
+            ScopeKind::CustomGrid
+        } else {
+            ScopeKind::Flex
+        };
+        let avail = self.available_rect();
+        let spacing = match dir {
+            Direction::Horizontal => style.gap.width.resolve_or_zero(Some(avail.width)),
+            Direction::Vertical => style.gap.height.resolve_or_zero(Some(avail.height)),
+        };
+        let pad_l = style.padding.left.resolve_or_zero(Some(avail.width));
+        let pad_r = style.padding.right.resolve_or_zero(Some(avail.width));
+        let pad_t = style.padding.top.resolve_or_zero(Some(avail.width));
+        let pad_b = style.padding.bottom.resolve_or_zero(Some(avail.width));
+        let est_w = style
+            .size
+            .width
+            .maybe_resolve(Some(avail.width))
+            .unwrap_or(avail.width);
+        let est_h = style
+            .size
+            .height
+            .maybe_resolve(Some(avail.height))
+            .unwrap_or(avail.height);
+        let inner = Rect::new(
+            avail.x + pad_l,
+            avail.y + pad_t,
+            (est_w - pad_l - pad_r).max(1.0),
+            (est_h - pad_t - pad_b).max(1.0),
+        );
+        let clip = self.cur_layout().clip;
+        let clip_id = self.cur_layout().clip_id;
+        let visual_clip_id = self.cur_layout().visual_clip_id;
+        let scroll_dy = self.cur_layout().scroll_delta_y;
+
+        let node = self.layout_tree.begin_with(style, NodeMeta::none());
+        let mut frame = match dir {
+            Direction::Horizontal => LayoutFrame::horizontal(node, clip_id, inner, spacing, clip),
+            Direction::Vertical => LayoutFrame::vertical(node, clip_id, inner, spacing, clip),
+        };
+        frame.visual_clip_id = visual_clip_id;
+        frame.kind = kind;
+        frame.scroll_delta_y = scroll_dy;
+
+        self.layout_stack.push(frame);
+        f(&mut *self);
+        let finished = self.layout_stack.pop().unwrap();
+        let _ = self.layout_tree.end();
+
+        let used_w = (finished.max_extent.x - avail.x + pad_r).max(0.0);
+        let used_h = (finished.max_extent.y - avail.y + pad_b)
+            .max(finished.max_cross)
+            .max(0.0);
+        let len = self.layout_stack.len();
+        self.layout_stack[len - 1].advance_fallback(used_w, used_h);
+    }
+
+    /// Horizontal Flexbox row with explicit `justify_content` and `align_items` spanning full
+    /// parent width.
+    pub fn row_align<F>(&mut self, justify: JustifyContent, align: AlignItems, f: F)
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        let gap = self.theme().metrics.item_spacing;
+        self.flex(
+            LayoutStyle {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                justify_content: Some(justify),
+                align_items: Some(align),
+                size: LayoutSize::new(pct(1.0), auto()),
+                gap: LayoutSize::new(lp_px(gap), lp_px(gap)),
+                flex_shrink: 0.0,
+                ..LayoutStyle::default()
+            },
+            f,
+        );
+    }
+
+    /// Vertical Flexbox column with explicit `justify_content` and `align_items`.
+    pub fn column_align<F>(&mut self, justify: JustifyContent, align: AlignItems, f: F)
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        let gap = self.theme().metrics.item_spacing;
+        self.flex(
+            LayoutStyle {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                justify_content: Some(justify),
+                align_items: Some(align),
+                size: LayoutSize::new(pct(1.0), auto()),
+                gap: LayoutSize::new(lp_px(gap), lp_px(gap)),
+                flex_shrink: 0.0,
+                ..LayoutStyle::default()
+            },
+            f,
+        );
+    }
+
+    /// Auto-wrapping horizontal Flexbox container (ideal for tag chips, toolbars, and responsive
+    /// button strips).
+    pub fn flex_wrap<F>(&mut self, gap: f32, f: F)
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        self.flex(
+            LayoutStyle {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                align_items: Some(AlignItems::Center),
+                size: LayoutSize::new(pct(1.0), auto()),
+                gap: LayoutSize::new(lp_px(gap), lp_px(gap)),
+                flex_shrink: 0.0,
+                ..LayoutStyle::default()
+            },
+            f,
+        );
+    }
+
+    /// Opens a full CSS Grid container with explicit `columns` and `rows` track definitions.
+    pub fn grid_template<F>(&mut self, columns: Vec<GridTrack>, rows: Vec<GridTrack>, f: F)
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        let gap = self.theme().metrics.item_spacing;
+        self.flex(
+            LayoutStyle::grid()
+                .width(pct(1.0))
+                .gap_px(gap)
+                .shrink(0.0)
+                .grid_columns(columns)
+                .grid_rows(rows),
+            f,
+        );
+    }
+
+    /// Wraps child widgets in a flexible container with `flex_grow: weight` so they expand to
+    /// share remaining space inside a `row`, `column`, or `flex` container.
+    pub fn grow<F>(&mut self, weight: f32, f: F)
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        let gap = self.theme().metrics.item_spacing;
+        self.flex(
+            LayoutStyle {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: Some(AlignItems::Stretch),
+                flex_grow: weight.max(0.0),
+                flex_shrink: 1.0,
+                gap: LayoutSize::new(lp_px(gap), lp_px(gap)),
+                ..LayoutStyle::default()
+            },
+            f,
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Panels, Z-Ordered Floating Windows & Modals
+    // -----------------------------------------------------------------------
+
+    /// Draws a docked/fixed panel at `rect` with optional `title` and lays out `f` inside it.
+    pub fn panel<F>(&mut self, id: &str, rect: Rect, title: Option<&str>, f: F) -> Rect
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        if rect.contains(self.input.mouse_pos) {
+            self.memory.pointer_over_ui = true;
+        }
+        let theme = self.theme_rc();
+        let pad = theme.metrics.panel_padding;
+        let top_off = if title.is_some() {
+            theme.metrics.titlebar_height + pad.top * 0.75
+        } else {
+            pad.top
+        };
+
+        let child_id = self.current_id().child(id);
+        let style = LayoutStyle {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: Some(AlignItems::FlexStart),
+            position: Position::Absolute,
+            inset: Edges::new(
+                lpa_px(rect.y),
+                LengthPercentageAuto::Auto,
+                LengthPercentageAuto::Auto,
+                lpa_px(rect.x),
+            ),
+            size: LayoutSize::new(px(rect.width), px(rect.height)),
+            padding: Edges::new(
+                lp_px(top_off),
+                lp_px(pad.right),
+                lp_px(pad.bottom),
+                lp_px(pad.left),
+            ),
+            gap: LayoutSize::new(lp_px(0.0), lp_px(theme.metrics.item_spacing)),
+            ..LayoutStyle::default()
+        };
+
+        let parent_clip_id = self.cur_layout().clip_id;
+        let node = self
+            .layout_tree
+            .begin_with(style, NodeMeta::widget(child_id));
+        let title_owned = title.map(|s| s.to_string());
+        let panel_theme = theme.clone();
+        self.paint_deferred_with_clip(parent_clip_id, move |ctx| {
+            let r = ctx.rect(node);
+            ctx.painter
+                .paint_panel(ctx.canvas, r, &panel_theme, title_owned.as_deref());
+        });
+
+        let clip_key = child_id.child("__clip");
+        let clip_id = self.push_clip_entry(ClipEntry {
+            parent: Some(parent_clip_id),
+            kind: ClipKind::Node(node),
+            backfill_id: Some(clip_key),
+        });
+        let inner = Rect::new(
+            rect.x + pad.left,
+            rect.y + top_off,
+            (rect.width - pad.left - pad.right).max(1.0),
+            (rect.height - top_off - pad.bottom).max(1.0),
+        );
+        let fallback_clip = self.cur_layout().clip.intersect(rect);
+        let clip = self.resolved_hit_clip(clip_key, fallback_clip);
+
+        self.id_stack.push(child_id);
+        self.layout_stack.push(LayoutFrame::vertical(
+            node,
+            clip_id,
+            inner,
+            theme.metrics.item_spacing,
+            clip,
+        ));
+        f(&mut *self);
+        self.layout_stack.pop();
+        self.id_stack.pop();
+        let _ = self.layout_tree.end();
+        rect
+    }
+
+    /// Draws a draggable, collapsible, resizable, click-to-front floating window at its remembered
+    /// position (starting at `default_pos` / `default_size`) and lays out `f` inside when expanded.
+    pub fn window<F>(&mut self, title: &str, default_pos: Vec2, default_size: Vec2, f: F) -> Rect
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        self.window_inner(title, default_pos, default_size, None, f)
+    }
+
+    /// Draws a closable, draggable, collapsible, resizable, click-to-front floating window with a
+    /// top-right `[×]` close button. Does nothing and returns `None` when `*open` is `false`.
+    pub fn window_closable<F>(
+        &mut self,
+        title: &str,
+        default_pos: Vec2,
+        default_size: Vec2,
+        open: &mut bool,
+        f: F,
+    ) -> Option<Rect>
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        if !*open {
+            return None;
+        }
+        let r = self.window_inner(title, default_pos, default_size, Some(open), f);
+        Some(r)
+    }
+
+    fn window_inner<F>(
+        &mut self,
+        title: &str,
+        default_pos: Vec2,
+        default_size: Vec2,
+        closable: Option<&mut bool>,
+        f: F,
+    ) -> Rect
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        let win_id = self.current_id().child("win").child(title);
+        self.memory.ensure_window_in_z_order(win_id);
+
+        let theme = self.theme_rc();
+        let tb_h = theme.metrics.titlebar_height;
+        let mut wm = self
+            .memory
+            .state_mut(win_id, || WindowMemory {
+                pos: default_pos,
+                size: default_size,
+                collapsed: false,
+            })
+            .clone();
+
+        let win_w = wm.size.x.max(140.0).min((self.viewport.x - 8.0).max(140.0));
+        let full_h = if wm.collapsed {
+            tb_h
+        } else {
+            wm.size
+                .y
+                .max(tb_h + 36.0)
+                .min((self.viewport.y - 8.0).max(tb_h + 36.0))
+        };
+        wm.pos.x = wm.pos.x.clamp(0.0, (self.viewport.x - 80.0).max(0.0));
+        wm.pos.y = wm.pos.y.clamp(0.0, (self.viewport.y - tb_h).max(0.0));
+        let mut rect = Rect::new(wm.pos.x, wm.pos.y, win_w, full_h);
+        let tb_rect = Rect::new(rect.x, rect.y, rect.width, tb_h);
+        let toggle_rect = Rect::new(rect.x, rect.y, 30.0, tb_h);
+        let close_rect = Rect::new(rect.right() - 28.0, rect.y + 4.0, 22.0, tb_h - 8.0);
+        let resize_rect = Rect::new(rect.right() - 16.0, rect.bottom() - 16.0, 16.0, 16.0);
+
+        let mpos = self.input.mouse_pos;
+        let blocked = self.is_blocked_for_window(win_id, mpos);
+        let over_win = !blocked && rect.contains(mpos);
+        if over_win {
+            self.memory.pointer_over_ui = true;
+            if self.input.left_pressed {
+                self.memory.focused_window = Some(win_id);
+                self.memory.bring_window_to_front(win_id);
+            }
+        }
+
+        let drag_id = win_id.child("__drag");
+        let resize_id = win_id.child("__resize");
+        let is_closable = closable.is_some();
+        let mut close_hov = false;
+        let mut closed_now = false;
+        if let Some(open_flag) = closable {
+            if !blocked && close_rect.contains(mpos) {
+                close_hov = true;
+                *self.cursor = CursorIcon::Pointer;
+                if self.input.left_pressed {
+                    *open_flag = false;
+                    closed_now = true;
+                }
+            }
+        }
+        if !closed_now {
+            if !blocked && toggle_rect.contains(mpos) && self.input.left_pressed {
+                wm.collapsed = !wm.collapsed;
+            } else if !blocked && !wm.collapsed && resize_rect.contains(mpos) {
+                *self.cursor = CursorIcon::ResizeNwSe;
+                if self.input.left_pressed {
+                    self.memory.active = Some(resize_id);
+                }
+            } else if !blocked && !close_hov && tb_rect.contains(mpos) {
+                *self.cursor = CursorIcon::Grab;
+                if self.input.left_pressed {
+                    self.memory.active = Some(drag_id);
+                }
+            }
+        }
+        if self.memory.active == Some(drag_id) && self.input.left_down && !self.input.left_pressed {
+            *self.cursor = CursorIcon::Grabbing;
+            wm.pos.x =
+                (wm.pos.x + self.input.mouse_delta.x).clamp(0.0, (self.viewport.x - 60.0).max(0.0));
+            wm.pos.y =
+                (wm.pos.y + self.input.mouse_delta.y).clamp(0.0, (self.viewport.y - tb_h).max(0.0));
+        }
+        if self.memory.active == Some(resize_id) && self.input.left_down && !self.input.left_pressed
+        {
+            *self.cursor = CursorIcon::ResizeNwSe;
+            wm.size.x = (wm.size.x + self.input.mouse_delta.x)
+                .clamp(160.0, (self.viewport.x - wm.pos.x - 4.0).max(160.0));
+            wm.size.y = (wm.size.y + self.input.mouse_delta.y).clamp(
+                tb_h + 48.0,
+                (self.viewport.y - wm.pos.y - 4.0).max(tb_h + 48.0),
+            );
+        }
+
+        let focused = self.memory.focused_window == Some(win_id)
+            || self.memory.active == Some(drag_id)
+            || self.memory.active == Some(resize_id)
+            || over_win;
+        let draw_w = wm.size.x.max(140.0).min((self.viewport.x - 8.0).max(140.0));
+        let draw_h = if wm.collapsed {
+            tb_h
+        } else {
+            wm.size
+                .y
+                .max(tb_h + 36.0)
+                .min((self.viewport.y - 8.0).max(tb_h + 36.0))
+        };
+        rect = Rect::new(wm.pos.x, wm.pos.y, draw_w, draw_h);
+        self.memory.set_state(win_id, wm.clone());
+        self.memory.window_rects.push((win_id, rect));
+
+        // Route all draw calls for this floating window into its own Z-ordered layer
+        let layer_idx = self.window_layers.len();
+        self.window_layers.push((win_id, Vec::new()));
+        let prev_target = self.draw_target;
+        self.draw_target = DrawTarget::Window(layer_idx);
+
+        let pad = theme.metrics.panel_padding;
+        let top_pad = tb_h + pad.top * 0.75;
+        let style = LayoutStyle {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: Some(AlignItems::FlexStart),
+            position: Position::Absolute,
+            inset: Edges::new(
+                lpa_px(rect.y),
+                LengthPercentageAuto::Auto,
+                LengthPercentageAuto::Auto,
+                lpa_px(rect.x),
+            ),
+            size: LayoutSize::new(px(rect.width), px(rect.height)),
+            padding: Edges::new(
+                lp_px(top_pad),
+                lp_px(pad.right),
+                lp_px(pad.bottom),
+                lp_px(pad.left),
+            ),
+            gap: LayoutSize::new(lp_px(0.0), lp_px(theme.metrics.item_spacing)),
+            ..LayoutStyle::default()
+        };
+
+        let node = self.layout_tree.begin_with(style, NodeMeta::widget(win_id));
+        let title_owned = title.to_string();
+        let collapsed = wm.collapsed;
+        let win_theme = theme.clone();
+        self.paint_deferred_with_clip(0, move |ctx| {
+            let r = ctx.rect(node);
+            ctx.painter
+                .paint_window(ctx.canvas, r, &title_owned, collapsed, focused, &win_theme);
+            if is_closable {
+                let th = win_theme.metrics.titlebar_height;
+                let draw_close = Rect::new(r.right() - 28.0, r.y + 4.0, 22.0, th - 8.0);
+                if close_hov {
+                    ctx.canvas.fill_round_rect(
+                        draw_close,
+                        4.0,
+                        Paint::Solid(win_theme.palette.danger.with_alpha(0.32)),
+                    );
+                }
+                let cx = draw_close.center().x;
+                let cy = draw_close.center().y;
+                let xcol = if close_hov {
+                    win_theme.palette.text
+                } else {
+                    win_theme.palette.text_muted
+                };
+                ctx.canvas
+                    .draw_line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, xcol, 1.5);
+                ctx.canvas
+                    .draw_line(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, xcol, 1.5);
+            }
+        });
+
+        if !wm.collapsed {
+            let clip_key = win_id.child("__clip");
+            let clip_id = self.push_clip_entry(ClipEntry {
+                parent: Some(0),
+                kind: ClipKind::Node(node),
+                backfill_id: Some(clip_key),
+            });
+            let inner = Rect::new(
+                rect.x + pad.left,
+                rect.y + top_pad,
+                (rect.width - pad.left - pad.right).max(1.0),
+                (rect.height - top_pad - pad.bottom).max(1.0),
+            );
+            let fallback_clip =
+                Rect::new(0.0, 0.0, self.viewport.x, self.viewport.y).intersect(rect);
+            let clip = self.resolved_hit_clip(clip_key, fallback_clip);
+            let prev_win = self.current_window_id;
+            self.current_window_id = Some(win_id);
+            self.id_stack.push(win_id);
+            self.layout_stack.push(LayoutFrame::vertical(
+                node,
+                clip_id,
+                inner,
+                theme.metrics.item_spacing,
+                clip,
+            ));
+            f(&mut *self);
+            self.layout_stack.pop();
+            self.id_stack.pop();
+            self.current_window_id = prev_win;
+
+            let grip_hi = self.memory.active == Some(resize_id) || resize_rect.contains(mpos);
+            let grip_col = if grip_hi {
+                theme.palette.accent
+            } else {
+                theme.palette.text_muted.with_alpha(0.45)
+            };
+            self.paint_deferred_with_clip(0, move |ctx| {
+                let r = ctx.rect(node);
+                for i in 0..3 {
+                    let d = 4.0 + (i as f32) * 3.5;
+                    ctx.canvas.draw_line(
+                        r.right() - d,
+                        r.bottom() - 3.0,
+                        r.right() - 3.0,
+                        r.bottom() - d,
+                        grip_col,
+                        1.2,
+                    );
+                }
+            });
+        }
+        let _ = self.layout_tree.end();
+        self.draw_target = prev_target;
+        rect
+    }
+
+    /// Centered modal dialog with a translucent backdrop that blocks all underlying UI
+    /// interactions, animated via [`Easing::EaseOutBack`] (honoring `Theme::metrics::anim_speed`).
+    pub fn modal<F>(&mut self, id: &str, title: &str, size: Vec2, open: &mut bool, f: F) -> bool
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        let mid = self.current_id().child("modal").child(id);
+        let t = self.animate_eased(id, *open, 0.22, Easing::EaseOutBack);
+        if !*open && t <= 0.01 {
+            return false;
+        }
+        let alpha = t.clamp(0.0, 1.0);
+        if *open {
+            self.memory.modal_active = true;
+            self.memory.pointer_over_ui = true;
+        }
+
+        let prev_target = self.draw_target;
+        self.draw_target = DrawTarget::Modal;
+
+        let theme = self.theme_rc();
+        let full = Rect::new(0.0, 0.0, self.viewport.x, self.viewport.y);
+        self.paint_deferred_with_clip(0, move |ctx| {
+            ctx.canvas
+                .fill_rect(full, Paint::Solid(Color::rgba(0.0, 0.0, 0.0, 0.56 * alpha)));
+        });
+
+        let scale = 0.90 + 0.10 * t;
+        let mw = (size.x * scale).min((self.viewport.x - 32.0).max(180.0));
+        let mh = (size.y * scale).min((self.viewport.y - 32.0).max(120.0));
+        let rect = Rect::new(
+            (self.viewport.x - mw) * 0.5,
+            (self.viewport.y - mh) * 0.5,
+            mw,
+            mh,
+        );
+
+        let tb_h = theme.metrics.titlebar_height;
+        let close_r = Rect::new(rect.right() - 28.0, rect.y + 4.0, 22.0, tb_h - 8.0);
+        let mpos = self.input.mouse_pos;
+        let close_hov = *open && close_r.contains(mpos);
+        if close_hov {
+            *self.cursor = CursorIcon::Pointer;
+            if self.input.left_pressed {
+                *open = false;
+            }
+        } else if *open && self.input.left_pressed && !rect.contains(mpos) {
+            *open = false;
+        }
+        if *open && self.input.key_pressed(Key::Escape) {
+            *open = false;
+        }
+
+        let pad = theme.metrics.panel_padding;
+        let top_pad = tb_h + pad.top * 0.75;
+        let style = LayoutStyle {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: Some(AlignItems::FlexStart),
+            position: Position::Absolute,
+            inset: Edges::new(
+                lpa_px(rect.y),
+                LengthPercentageAuto::Auto,
+                LengthPercentageAuto::Auto,
+                lpa_px(rect.x),
+            ),
+            size: LayoutSize::new(px(rect.width), px(rect.height)),
+            padding: Edges::new(
+                lp_px(top_pad),
+                lp_px(pad.right),
+                lp_px(pad.bottom),
+                lp_px(pad.left),
+            ),
+            gap: LayoutSize::new(lp_px(0.0), lp_px(theme.metrics.item_spacing)),
+            ..LayoutStyle::default()
+        };
+
+        let node = self.layout_tree.begin_with(style, NodeMeta::widget(mid));
+        let title_owned = title.to_string();
+        let modal_theme = theme.clone();
+        self.paint_deferred_with_clip(0, move |ctx| {
+            let r = ctx.rect(node);
+            ctx.painter
+                .paint_window(ctx.canvas, r, &title_owned, false, true, &modal_theme);
+            let th = modal_theme.metrics.titlebar_height;
+            let cr = Rect::new(r.right() - 28.0, r.y + 4.0, 22.0, th - 8.0);
+            if close_hov {
+                ctx.canvas.fill_round_rect(
+                    cr,
+                    4.0,
+                    Paint::Solid(modal_theme.palette.danger.with_alpha(0.32)),
+                );
+            }
+            let cx = cr.center().x;
+            let cy = cr.center().y;
+            let xcol = if close_hov {
+                modal_theme.palette.text
+            } else {
+                modal_theme.palette.text_muted
+            };
+            ctx.canvas
+                .draw_line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, xcol, 1.5);
+            ctx.canvas
+                .draw_line(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, xcol, 1.5);
+        });
+
+        let clip_key = mid.child("__clip");
+        let clip_id = self.push_clip_entry(ClipEntry {
+            parent: Some(0),
+            kind: ClipKind::Node(node),
+            backfill_id: Some(clip_key),
+        });
+        let inner = Rect::new(
+            rect.x + pad.left,
+            rect.y + top_pad,
+            (rect.width - pad.left - pad.right).max(1.0),
+            (rect.height - top_pad - pad.bottom).max(1.0),
+        );
+        let clip = self.resolved_hit_clip(clip_key, full.intersect(rect));
+        let prev_modal = self.in_modal;
+        self.in_modal = true;
+        self.id_stack.push(mid);
+        self.layout_stack.push(LayoutFrame::vertical(
+            node,
+            clip_id,
+            inner,
+            theme.metrics.item_spacing,
+            clip,
+        ));
+        f(&mut *self);
+        self.layout_stack.pop();
+        self.id_stack.pop();
+        self.in_modal = prev_modal;
+        let _ = self.layout_tree.end();
+        self.draw_target = prev_target;
+        true
+    }
+
+    // -----------------------------------------------------------------------
+    // Standard Containers: Group, Column, Row, Grid, Indent, Scroll, Collapsing
+    // -----------------------------------------------------------------------
+
+    /// Lays out child widgets inside an inset rounded group box whose height automatically wraps
+    /// its children in the same frame (zero 1-frame flicker).
+    pub fn group<F>(&mut self, id: &str, f: F) -> Rect
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        let gid = self.current_id().child("grp").child(id);
+        let theme = self.theme_rc();
+        let avail = self.available_rect();
+        let pad = 10.0f32;
+        let clip = self.cur_layout().clip;
+        let clip_id = self.cur_layout().clip_id;
+        let visual_clip_id = self.cur_layout().visual_clip_id;
+        let scroll_dy = self.cur_layout().scroll_delta_y;
+
+        let style = self.apply_next_item_style(LayoutStyle {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: Some(AlignItems::FlexStart),
+            size: LayoutSize::new(pct(1.0), auto()),
+            min_size: LayoutSize::new(auto(), px(24.0)),
+            padding: Edges::all(lp_px(pad)),
+            gap: LayoutSize::new(lp_px(0.0), lp_px(theme.metrics.item_spacing)),
+            flex_shrink: 0.0,
+            ..LayoutStyle::default()
+        });
+
+        let node = self.layout_tree.begin_with(style, NodeMeta::widget(gid));
+        let grp_theme = theme.clone();
+        self.paint_node(node, move |ctx, r| {
+            ctx.painter.paint_group(ctx.canvas, r, &grp_theme);
+        });
+
+        let inner = Rect::new(
+            avail.x + pad,
+            avail.y + pad,
+            (avail.width - pad * 2.0).max(1.0),
+            (avail.height - pad * 2.0).max(1.0),
+        );
+        let mut frame =
+            LayoutFrame::vertical(node, clip_id, inner, theme.metrics.item_spacing, clip);
+        frame.visual_clip_id = visual_clip_id;
+        frame.scroll_delta_y = scroll_dy;
+
+        self.id_stack.push(gid);
+        self.layout_stack.push(frame);
+        f(&mut *self);
+        let finished = self.layout_stack.pop().unwrap();
+        self.id_stack.pop();
+        let _ = self.layout_tree.end();
+
+        let used_h = (finished.max_extent.y - inner.y).max(12.0) + pad * 2.0;
+        let len = self.layout_stack.len();
+        let fallback = self.layout_stack[len - 1].advance_fallback(avail.width, used_h);
+        self.memory
+            .prev_rects
+            .get(&gid.0)
+            .copied()
+            .unwrap_or(fallback)
+    }
+
+    /// Lays out child widgets vertically inside the remaining available space.
+    pub fn column<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        let spacing = self.theme().metrics.item_spacing;
+        self.flex(
+            LayoutStyle {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: Some(AlignItems::FlexStart),
+                gap: LayoutSize::new(lp_px(0.0), lp_px(spacing)),
+                flex_shrink: 0.0,
+                ..LayoutStyle::default()
+            },
+            f,
+        );
+    }
+
+    /// Lays out child widgets horizontally in a single row using the theme's `item_spacing`.
+    pub fn row<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        let gap = self.theme().metrics.item_spacing;
+        self.row_spaced(gap, f);
+    }
+
+    /// Lays out child widgets horizontally with an explicit pixel `gap`.
+    pub fn row_spaced<F>(&mut self, gap: f32, f: F)
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        let width_dim = match self.cur_layout().dir {
+            Direction::Vertical => pct(1.0),
+            Direction::Horizontal => auto(),
+        };
+        self.flex(
+            LayoutStyle {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: Some(AlignItems::Center),
+                size: LayoutSize::new(width_dim, auto()),
+                gap: LayoutSize::new(lp_px(gap), lp_px(0.0)),
+                flex_shrink: 0.0,
+                ..LayoutStyle::default()
+            },
+            f,
+        );
+    }
+
+    /// Lays out child widgets in a uniform `cols`-column CSS Grid with fixed `cell_height`.
+    pub fn grid<F>(&mut self, cols: usize, cell_height: f32, f: F)
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        let c = cols.max(1);
+        let avail = self.available_rect();
+        let spacing = self.theme().metrics.item_spacing;
+        let clip = self.cur_layout().clip;
+        let clip_id = self.cur_layout().clip_id;
+        let visual_clip_id = self.cur_layout().visual_clip_id;
+        let scroll_dy = self.cur_layout().scroll_delta_y;
+
+        let style = self.apply_next_item_style(
+            LayoutStyle::grid()
+                .width(pct(1.0))
+                .gap_px(spacing)
+                .shrink(0.0)
+                .grid_columns(
+                    vec![repeat(
+                    TrackRepeat::Count(c as u16),
+                    vec![TrackSizing::fr(1.0)],
+                )],
+                )
+                .grid_auto_rows(vec![TrackSizing::px(cell_height)]),
+        );
+
+        let node = self.layout_tree.begin_with(style, NodeMeta::none());
+        let mut frame = LayoutFrame::grid(node, clip_id, avail, c, cell_height, spacing, clip);
+        frame.visual_clip_id = visual_clip_id;
+        frame.scroll_delta_y = scroll_dy;
+
+        self.layout_stack.push(frame);
+        f(&mut *self);
+        let finished = self.layout_stack.pop().unwrap();
+        let _ = self.layout_tree.end();
+
+        let used_h = (finished.max_extent.y - avail.y).max(0.0);
+        let len = self.layout_stack.len();
+        self.layout_stack[len - 1].advance_fallback(avail.width, used_h);
+    }
+
+    /// Indents child widgets horizontally by `px_len` logical pixels.
+    pub fn indent<F>(&mut self, px_len: f32, f: F)
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        let spacing = self.theme().metrics.item_spacing;
+        self.flex(
+            LayoutStyle {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: Some(AlignItems::FlexStart),
+                size: LayoutSize::new(pct(1.0), auto()),
+                padding: Edges::new(lp_px(0.0), lp_px(0.0), lp_px(0.0), lp_px(px_len)),
+                gap: LayoutSize::new(lp_px(0.0), lp_px(spacing)),
+                flex_shrink: 0.0,
+                ..LayoutStyle::default()
+            },
+            f,
+        );
+    }
+
+    /// Clipped vertical scroll area of fixed `height` with mouse-wheel scrolling and a draggable
+    /// scrollbar thumb.
+    pub fn scroll_area<F>(&mut self, id: &str, height: f32, f: F)
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        let sid = self.current_id().child("scroll").child(id);
+        let theme = self.theme_rc();
+        let avail = self.available_rect();
+        let box_h = height.max(24.0);
+        let sb_w = theme.metrics.scrollbar_width;
+
+        let scroll_key = sid.child("y");
+        let content_key = sid.child("h");
+        let grab_key = sid.child("grab");
+
+        let outer_style = self.apply_next_item_style(LayoutStyle {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            size: LayoutSize::new(pct(1.0), px(box_h)),
+            flex_shrink: 0.0,
+            ..LayoutStyle::default()
+        });
+        let outer_node = self
+            .layout_tree
+            .begin_with(outer_style, NodeMeta::widget(sid));
+        let len = self.layout_stack.len();
+        let fallback_rect = self.layout_stack[len - 1].advance_fallback(avail.width, box_h);
+        let rect = self
+            .memory
+            .prev_rects
+            .get(&sid.0)
+            .copied()
+            .unwrap_or(fallback_rect);
+
+        let prev_scroll_y = self.memory.get_float(scroll_key, 0.0);
+        let mut scroll_y = prev_scroll_y;
+        let prev_content_h = self.memory.get_float(content_key, rect.height);
+        let max_scroll = (prev_content_h - rect.height).max(0.0);
+
+        let mpos = self.input.mouse_pos;
+        let blocked = self.is_blocked_at(mpos);
+        if self.is_enabled()
+            && !blocked
+            && rect.contains(mpos)
+            && self.input.scroll_delta.y.abs() > 0.01
+        {
+            scroll_y = (scroll_y - self.input.scroll_delta.y).clamp(0.0, max_scroll);
+        }
+
+        let need_sb = prev_content_h > rect.height + 1.0;
+        let sb_id = sid.child("thumb");
+        let track = Rect::new(rect.right() - sb_w, rect.y + 2.0, sb_w, rect.height - 4.0);
+        let hit_track = Rect::new(track.x - 2.0, track.y, track.width + 4.0, track.height);
+        let mut sb_state = WidgetState::default();
+
+        if need_sb {
+            let frac = (rect.height / prev_content_h).clamp(0.12, 1.0);
+            let thumb_h = (track.height * frac).max(18.0);
+            let travel = (track.height - thumb_h).max(1.0);
+            let cur_thumb_y = track.y + (scroll_y / max_scroll.max(1.0)) * travel;
+
+            let (resp, st) = self.interact_rect(sb_id, hit_track, CursorIcon::Grab);
+            sb_state = st;
+            if resp.active && self.input.left_pressed {
+                let grab_off = if mpos.y >= cur_thumb_y && mpos.y <= cur_thumb_y + thumb_h {
+                    mpos.y - cur_thumb_y
+                } else {
+                    thumb_h * 0.5
+                };
+                self.memory.set_float(grab_key, grab_off);
+            }
+            if resp.active && self.input.left_down {
+                let grab_off = self.memory.get_float(grab_key, thumb_h * 0.5);
+                let target_t = ((mpos.y - track.y - grab_off) / travel).clamp(0.0, 1.0);
+                scroll_y = target_t * max_scroll;
+            }
+        }
+
+        let content_w = if need_sb {
+            (rect.width - sb_w - 6.0).max(10.0)
+        } else {
+            rect.width
+        };
+
+        let parent_clip = self.cur_layout().clip;
+        let parent_clip_id = self.cur_layout().clip_id;
+        let clip_key = sid.child("__clip");
+        let clip = self.resolved_hit_clip(clip_key, parent_clip.intersect(rect));
+        let top_bleed = if scroll_y <= 0.5 { 12.0 } else { 0.0 };
+        let bot_bleed = if !need_sb || scroll_y >= max_scroll - 0.5 {
+            12.0
+        } else {
+            0.0
+        };
+        let hit_clip_id = self.push_clip_entry(ClipEntry {
+            parent: Some(parent_clip_id),
+            kind: ClipKind::Node(outer_node),
+            backfill_id: Some(clip_key),
+        });
+        let visual_clip_id = self.push_clip_entry(ClipEntry {
+            parent: Some(parent_clip_id),
+            kind: ClipKind::ScrollVisual {
+                node: outer_node,
+                top_bleed,
+                bot_bleed,
+            },
+            backfill_id: None,
+        });
+
+        let right_inset = if need_sb { sb_w + 6.0 } else { 0.0 };
+        let inner_style = LayoutStyle {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: Some(AlignItems::FlexStart),
+            position: Position::Absolute,
+            inset: Edges::new(
+                lpa_px(-scroll_y),
+                lpa_px(right_inset),
+                LengthPercentageAuto::Auto,
+                lpa_px(0.0),
+            ),
+            size: LayoutSize::new(auto(), auto()),
+            gap: LayoutSize::new(lp_px(0.0), lp_px(theme.metrics.item_spacing)),
+            ..LayoutStyle::default()
+        };
+        let content_node = self.layout_tree.begin_with(
+            inner_style,
+            NodeMeta::none().with_on_solved(move |r, mem| {
+                mem.set_float(content_key, r.height);
+            }),
+        );
+
+        let prev_focused_child = self.focused_child_rect.take();
+        let inner_fallback = Rect::new(rect.x, rect.y - scroll_y, content_w, 100000.0);
+        let mut frame = LayoutFrame::vertical(
+            content_node,
+            hit_clip_id,
+            inner_fallback,
+            theme.metrics.item_spacing,
+            clip,
+        );
+        frame.visual_clip_id = visual_clip_id;
+        frame.scroll_delta_y = scroll_y - prev_scroll_y;
+
+        self.id_stack.push(sid);
+        self.layout_stack.push(frame);
+        f(&mut *self);
+        let finished = self.layout_stack.pop().unwrap();
+        self.id_stack.pop();
+        let _ = self.layout_tree.end();
+        let _ = self.layout_tree.end();
+
+        let est_content_h = (finished.max_extent.y - inner_fallback.y).max(0.0);
+        let new_max = (est_content_h - rect.height).max(0.0);
+        if self.tab_navigated {
+            if let Some(fr) = self.focused_child_rect {
+                if fr.y < rect.y {
+                    scroll_y -= rect.y - fr.y + 4.0;
+                } else if fr.bottom() > rect.bottom() {
+                    scroll_y += fr.bottom() - rect.bottom() + 4.0;
+                }
+            }
+        }
+        self.focused_child_rect = prev_focused_child;
+        scroll_y = scroll_y.clamp(0.0, new_max.max(max_scroll));
+        self.memory.set_float(scroll_key, scroll_y);
+
+        self.paint_deferred_with_clip(parent_clip_id, move |ctx| {
+            let r = ctx.rect(outer_node);
+            let ch = ctx.rect(content_node).height;
+            if ch > r.height + 1.0 {
+                let sw = theme.metrics.scrollbar_width;
+                let tr = Rect::new(r.right() - sw, r.y + 2.0, sw, r.height - 4.0);
+                let ms = (ch - r.height).max(1.0);
+                let frac = (r.height / ch).clamp(0.12, 1.0);
+                let th = (tr.height * frac).max(18.0);
+                let travel = (tr.height - th).max(1.0);
+                let thumb = Rect::new(
+                    tr.x,
+                    tr.y + (scroll_y.clamp(0.0, ms) / ms) * travel,
+                    tr.width,
+                    th,
+                );
+                ctx.painter
+                    .paint_scrollbar(ctx.canvas, tr, thumb, sb_state, &theme);
+            }
+        });
+    }
+
+    /// Collapsible section header with animated chevron; runs `f` indented when expanded and
+    /// returns `true` if open.
+    pub fn collapsing<F>(&mut self, title: &str, default_open: bool, f: F) -> bool
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        let cid = self.current_id().child("col").child(title);
+        let mut open = self.memory.get_bool(cid, default_open);
+        let theme = self.theme_rc();
+        let avail = self.available_rect();
+        let h = theme.metrics.row_height - 2.0;
+        let style = self.full_width_leaf_style(h);
+        let (node, rect) = self.alloc_leaf_widget(Some(cid), style, avail.width, h);
+        let (mut resp, st) = self.interact_rect(cid, rect, CursorIcon::Pointer);
+        if !st.disabled {
+            self.register_focusable(cid);
+            if resp.focused
+                && (self.input.key_pressed(Key::Enter) || self.input.key_pressed(Key::Space))
+            {
+                resp.clicked = true;
+            }
+        }
+        if resp.clicked {
+            open = !open;
+            self.memory.set_bool(cid, open);
+        }
+
+        let focus_ring = self.record_focus_ring(rect, st.focused);
+        let title_owned = title.to_string();
+        self.paint_node(node, move |ctx, r| {
+            let p = &theme.palette;
+            let alpha = if st.disabled { 0.45 } else { 1.0 };
+            if st.hover_t > 0.01 {
+                ctx.canvas.fill_round_rect(
+                    r,
+                    theme.metrics.corner_radius,
+                    Paint::Solid(p.bg_widget_hover.mul_alpha(st.hover_t * 0.45)),
+                );
+            }
+            let cx = r.x + 10.0;
+            let cy = r.center().y;
+            let mut chev = Path::new();
+            if open {
+                chev.move_to(cx - 4.0, cy - 2.0);
+                chev.line_to(cx, cy + 2.5);
+                chev.line_to(cx + 4.0, cy - 2.0);
+            } else {
+                chev.move_to(cx - 2.5, cy - 4.0);
+                chev.line_to(cx + 2.5, cy);
+                chev.line_to(cx - 2.5, cy + 4.0);
+            }
+            ctx.canvas.stroke_path(
+                &chev,
+                Paint::Solid(p.accent.mul_alpha(alpha)),
+                &StrokeStyle::round(1.7),
+            );
+            ctx.canvas.save();
+            ctx.canvas.set_font_id(theme.metrics.font_id);
+            ctx.canvas.set_text_align(TextAlign::Left);
+            ctx.canvas.set_text_baseline(TextBaseline::Middle);
+            ctx.canvas.draw_text(
+                &title_owned,
+                r.x + 22.0,
+                cy,
+                theme.metrics.font_size,
+                p.text.mul_alpha(alpha),
+            );
+            ctx.canvas.restore();
+            if focus_ring {
+                ctx.painter
+                    .paint_focus_ring(ctx.canvas, r, theme.metrics.corner_radius, &theme);
+            }
+        });
+
+        if open {
+            self.id_stack.push(cid);
+            self.indent(14.0, f);
+            self.id_stack.pop();
+        }
+        open
+    }
+
+    /// Draws a crisp horizontal divider line across the current container width.
+    pub fn separator(&mut self) {
+        let avail = self.available_rect();
+        let style = self.full_width_leaf_style(8.0);
+        let (node, _) = self.alloc_leaf_widget(None, style, avail.width, 8.0);
+        let color = self.theme().palette.border;
+        self.paint_node(node, move |ctx, r| {
+            let y = r.center().y;
+            ctx.canvas.draw_line(r.x, y, r.right(), y, color, 1.0);
+        });
+    }
+}
