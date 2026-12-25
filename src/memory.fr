@@ -40,6 +40,7 @@ pub(crate) struct Memory {
     state: HashMap<u64, StateEntry>,
     pub(crate) frame_dt: f32,
     pub(crate) pointer_over_ui: bool,
+    pub(crate) pointer_dragging: bool,
     pub(crate) prev_rects: HashMap<u64, Rect>,
     pub(crate) rects: HashMap<u64, Rect>,
     pub(crate) prev_clips: HashMap<u64, Rect>,
@@ -72,6 +73,7 @@ impl Memory {
             state: HashMap::new(),
             frame_dt: 1.0 / 60.0,
             pointer_over_ui: false,
+            pointer_dragging: false,
             prev_rects: HashMap::new(),
             rects: HashMap::new(),
             prev_clips: HashMap::new(),
@@ -95,6 +97,7 @@ impl Memory {
         self.frame_dt = dt.clamp(0.0005, 0.1);
         self.hot = None;
         self.pointer_over_ui = false;
+        self.pointer_dragging = false;
         self.ime_cursor_rect = None;
         self.prev_rects = std::mem::take(&mut self.rects);
         self.prev_clips = std::mem::take(&mut self.clips);

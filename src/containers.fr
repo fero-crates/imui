@@ -610,6 +610,9 @@ impl<'a> Ui<'a> {
                 }
             }
         }
+        if self.memory.active == Some(drag_id) || self.memory.active == Some(resize_id) {
+            self.memory.pointer_dragging = true;
+        }
         if self.memory.active == Some(drag_id) && self.input.left_down && !self.input.left_pressed {
             *self.cursor = CursorIcon::Grabbing;
             wm.pos.x =

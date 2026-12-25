@@ -247,6 +247,19 @@ impl Context {
         self.memory.pointer_over_ui || self.memory.active.is_some()
     }
 
+    /// Returns `true` if a draggable UI widget (floating window titlebar/resize grip, slider,
+    /// drag value, scrollbar thumb, splitter, or text selection) is actively capturing pointer
+    /// drag gestures this frame.
+    ///
+    /// Unlike [`Context::wants_pointer`], this returns `false` when the pointer merely hovers or
+    /// rests on passive panel backgrounds or simple clickable buttons. Embedded web hosts can use
+    /// this on `touchmove` to call `preventDefault()` only while an active drag is in progress,
+    /// keeping native page scrolling smooth everywhere else.
+    #[inline]
+    pub fn wants_pointer_drag(&self) -> bool {
+        self.memory.pointer_dragging
+    }
+
     /// Returns `true` if a UI widget (such as a `text_input`) currently owns keyboard focus
     /// (games should pause movement/hotkeys when this returns `true`).
     #[inline]
@@ -507,6 +520,7 @@ impl Context {
 
         if self.input.left_released {
             self.memory.active = None;
+            self.memory.pointer_dragging = false;
         }
         if !ime_composing && self.input.key_pressed(Key::Escape) {
             self.memory.focused = None;

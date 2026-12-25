@@ -1702,3 +1702,129 @@ fn test_imui_with_software_renderer() {
     }
     assert!(non_zero > 5000);
 }
+
+#[test]
+fn test_wants_pointer_drag_distinguishes_drag_from_click_and_background() {
+    let mut ctx = Context::new();
+    let mut val = 0.5f32;
+    let mut btn_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut slider_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut open = true;
+
+    let run_scene = |ctx: &mut Context,
+    val: &mut f32,
+    open: &mut bool,
+    btn_rect: &mut Rect,
+    slider_rect: &mut Rect| {
+        ctx.run(640.0, 420.0, 1.0 / 60.0, |ui| {
+            ui.panel("bg", Rect::new(0.0, 0.0, 640.0, 420.0), None, |ui| {
+                *btn_rect = ui.primary_button("Click Me").rect;
+                *slider_rect = ui.slider("Power", val, 0.0, 1.0).rect;
+            });
+            ui.window_with_open(
+                "DragWin",
+                WindowOptions::at(Vec2::new(360.0, 180.0)).with_width(px(220.0)),
+                open,
+                |ui| {
+                    ui.muted("Draggable floating window");
+                },
+            );
+        });
+    };
+
+    // Frame 1: solve layout
+    run_scene(
+        &mut ctx,
+        &mut val,
+        &mut open,
+        &mut btn_rect,
+        &mut slider_rect,
+    );
+
+    // 1. Pressing passive background -> wants_pointer() is true, wants_pointer_drag() is false
+    ctx.input_mut().set_mouse_pos(40.0, 380.0);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    run_scene(
+        &mut ctx,
+        &mut val,
+        &mut open,
+        &mut btn_rect,
+        &mut slider_rect,
+    );
+    assert!(ctx.wants_pointer());
+    assert!(!ctx.wants_pointer_drag());
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    run_scene(
+        &mut ctx,
+        &mut val,
+        &mut open,
+        &mut btn_rect,
+        &mut slider_rect,
+    );
+
+    // 2. Pressing a simple clickable button -> wants_pointer_drag() stays false so page swipe works
+    ctx.input_mut()
+        .set_mouse_pos(btn_rect.center().x, btn_rect.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    run_scene(
+        &mut ctx,
+        &mut val,
+        &mut open,
+        &mut btn_rect,
+        &mut slider_rect,
+    );
+    assert!(ctx.wants_pointer());
+    assert!(!ctx.wants_pointer_drag());
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    run_scene(
+        &mut ctx,
+        &mut val,
+        &mut open,
+        &mut btn_rect,
+        &mut slider_rect,
+    );
+
+    // 3. Pressing a slider -> wants_pointer_drag() becomes true, then clears on release
+    ctx.input_mut()
+        .set_mouse_pos(slider_rect.center().x, slider_rect.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    run_scene(
+        &mut ctx,
+        &mut val,
+        &mut open,
+        &mut btn_rect,
+        &mut slider_rect,
+    );
+    assert!(ctx.wants_pointer_drag());
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    run_scene(
+        &mut ctx,
+        &mut val,
+        &mut open,
+        &mut btn_rect,
+        &mut slider_rect,
+    );
+    assert!(!ctx.wants_pointer_drag());
+
+    // 4. Pressing a floating window titlebar -> wants_pointer_drag() becomes true, clears on
+    //    release
+    ctx.input_mut().set_mouse_pos(440.0, 194.0);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    run_scene(
+        &mut ctx,
+        &mut val,
+        &mut open,
+        &mut btn_rect,
+        &mut slider_rect,
+    );
+    assert!(ctx.wants_pointer_drag());
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    run_scene(
+        &mut ctx,
+        &mut val,
+        &mut open,
+        &mut btn_rect,
+        &mut slider_rect,
+    );
+    assert!(!ctx.wants_pointer_drag());
+}

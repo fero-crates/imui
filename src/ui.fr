@@ -827,6 +827,19 @@ impl<'a> Ui<'a> {
         }
 
         let active = !disabled && self.memory.active == Some(id);
+        if active
+            && matches!(
+                hover_cursor,
+                CursorIcon::Text
+                    | CursorIcon::ResizeH
+                    | CursorIcon::ResizeV
+                    | CursorIcon::ResizeNwSe
+                    | CursorIcon::Grab
+                    | CursorIcon::Grabbing
+            )
+        {
+            self.memory.pointer_dragging = true;
+        }
         let clicked = active && self.input.left_released && inside;
         let right_clicked = hovered && self.input.right_released;
         let focused = !disabled && self.memory.focused == Some(id);
