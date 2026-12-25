@@ -3,7 +3,7 @@
 
 use canvas::{Color, Paint, Path, Rect, StrokeStyle, TextAlign, TextBaseline};
 use layout::{
-    AlignItems, Display, Edges, FlexDirection, FlexWrap, GridTrack, JustifyContent,
+    AlignItems, Dimension, Display, Edges, FlexDirection, FlexWrap, GridTrack, JustifyContent,
     LengthPercentageAuto, Position, Size as LayoutSize, Style as LayoutStyle, TrackRepeat,
     TrackSizing, auto, lp_px, lpa_px, pct, px, repeat,
 };
@@ -16,12 +16,137 @@ use crate::{
     ui::{DrawTarget, Ui},
 };
 
+/// Configuration options for floating windows opened via [`Ui::window_with`] and
+/// [`Ui::window_with_open`].
+///
+/// By default, windows start at `280px` width and `auto()` height (automatically fitting their
+/// content up to the viewport height), and enable dragging, collapsing, resizing, and automatic
+/// vertical scrolling whenever content exceeds the window height.
+///
+/// # Examples
+/// ```fero
+/// use imui::prelude::*;
+/// use math::Vec2;
+///
+/// let mut ctx = Context::new();
+/// ctx.run(640.0, 480.0, 1.0 / 60.0, |ui| {
+///     ui.window_with(
+///         "Inspector",
+///         WindowOptions::at(Vec2::new(40.0, 40.0)).with_width(px(260.0)),
+///         |ui| {
+///             ui.label("Height automatically fits all widgets.");
+///             ui.primary_button("Apply");
+///         },
+///     );
+/// });
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct WindowOptions {
+    /// Initial top-left position in logical viewport pixels.
+    pub default_pos: Vec2,
+    /// Initial window width (`px(280.0)` by default, or `auto()` to fit content).
+    pub default_width: Dimension,
+    /// Initial window height (`auto()` by default to wrap content, or `px(...)` for a fixed
+    /// height).
+    pub default_height: Dimension,
+    /// Minimum window dimensions `(width, height)` in logical pixels.
+    pub min_size: Vec2,
+    /// Whether the user can drag the bottom-right corner grip to resize the window.
+    pub resizable: bool,
+    /// Whether clicking the titlebar chevron collapses/expands the window.
+    pub collapsible: bool,
+    /// Whether overflowing content automatically scrolls vertically with a scrollbar.
+    pub scrollable: bool,
+}
+
+impl Default for WindowOptions {
+    fn default() -> WindowOptions {
+        WindowOptions::at(Vec2::new(40.0, 40.0))
+    }
+}
+
+impl WindowOptions {
+    /// Creates default floating window options anchored at `default_pos` (`280px` width,
+    /// `auto()` content-fitting height, resizable, collapsible, and scrollable on overflow).
+    #[inline]
+    pub fn at(default_pos: Vec2) -> WindowOptions {
+        WindowOptions {
+            default_pos,
+            default_width: px(280.0),
+            default_height: auto(),
+            min_size: Vec2::new(160.0, 80.0),
+            resizable: true,
+            collapsible: true,
+            scrollable: true,
+        }
+    }
+
+    /// Sets explicit initial fixed pixel `(width, height)`.
+    #[inline]
+    pub fn with_size(mut self, width: f32, height: f32) -> WindowOptions {
+        self.default_width = px(width);
+        self.default_height = px(height);
+        self
+    }
+
+    /// Sets the initial window width [`Dimension`] (e.g. `px(280.0)` or `auto()`).
+    #[inline]
+    pub fn with_width(mut self, width: Dimension) -> WindowOptions {
+        self.default_width = width;
+        self
+    }
+
+    /// Sets the initial window height [`Dimension`] (e.g. `auto()` or `px(240.0)`).
+    #[inline]
+    pub fn with_height(mut self, height: Dimension) -> WindowOptions {
+        self.default_height = height;
+        self
+    }
+
+    /// Sets the minimum `(width, height)` in logical pixels.
+    #[inline]
+    pub fn with_min_size(mut self, min_w: f32, min_h: f32) -> WindowOptions {
+        self.min_size = Vec2::new(min_w, min_h);
+        self
+    }
+
+    /// Enables or disables user corner-drag resizing.
+    #[inline]
+    pub fn with_resizable(mut self, resizable: bool) -> WindowOptions {
+        self.resizable = resizable;
+        self
+    }
+
+    /// Enables or disables collapsing via the titlebar chevron.
+    #[inline]
+    pub fn with_collapsible(mut self, collapsible: bool) -> WindowOptions {
+        self.collapsible = collapsible;
+        self
+    }
+
+    /// Enables or disables automatic vertical scrolling when body content overflows.
+    #[inline]
+    pub fn with_scrollable(mut self, scrollable: bool) -> WindowOptions {
+        self.scrollable = scrollable;
+        self
+    }
+}
+
 /// Persistent geometry state of a floating draggable/resizable window.
 #[derive(Clone, Debug)]
 struct WindowMemory {
     pos: Vec2,
     size: Vec2,
+    user_resized: bool,
     collapsed: bool,
+}
+
+fn resolve_window_dim(dim: Dimension, viewport_extent: f32, fallback: f32) -> f32 {
+    match dim {
+        Dimension::Px(v) => v,
+        Dimension::Percent(p) => viewport_extent * p,
+        Dimension::Auto => fallback,
+    }
 }
 
 impl<'a> Ui<'a> {
@@ -309,15 +434,22 @@ impl<'a> Ui<'a> {
 
     /// Draws a draggable, collapsible, resizable, click-to-front floating window at its remembered
     /// position (starting at `default_pos` / `default_size`) and lays out `f` inside when expanded.
+    ///
+    /// For auto-fitting content height or finer control over resizing, collapsing, and scrolling,
+    /// see [`Ui::window_with`].
     pub fn window<F>(&mut self, title: &str, default_pos: Vec2, default_size: Vec2, f: F) -> Rect
     where
         F: FnOnce(&mut Ui<'a>),
     {
-        self.window_inner(title, default_pos, default_size, None, f)
+        let opts = WindowOptions::at(default_pos).with_size(default_size.x, default_size.y);
+        self.window_inner(title, &opts, None, f)
     }
 
     /// Draws a closable, draggable, collapsible, resizable, click-to-front floating window with a
     /// top-right `[×]` close button. Does nothing and returns `None` when `*open` is `false`.
+    ///
+    /// For auto-fitting content height or finer control over resizing, collapsing, and scrolling,
+    /// see [`Ui::window_with_open`].
     pub fn window_closable<F>(
         &mut self,
         title: &str,
@@ -332,15 +464,43 @@ impl<'a> Ui<'a> {
         if !*open {
             return None;
         }
-        let r = self.window_inner(title, default_pos, default_size, Some(open), f);
+        let opts = WindowOptions::at(default_pos).with_size(default_size.x, default_size.y);
+        let r = self.window_inner(title, &opts, Some(open), f);
+        Some(r)
+    }
+
+    /// Draws a floating window configured with [`WindowOptions`] (supporting `auto()` content
+    /// height, viewport clamping, and automatic vertical scrolling on overflow).
+    pub fn window_with<F>(&mut self, title: &str, opts: WindowOptions, f: F) -> Rect
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        self.window_inner(title, &opts, None, f)
+    }
+
+    /// Draws a closable floating window configured with [`WindowOptions`] and a top-right `[×]`
+    /// close button. Does nothing and returns `None` when `*open` is `false`.
+    pub fn window_with_open<F>(
+        &mut self,
+        title: &str,
+        opts: WindowOptions,
+        open: &mut bool,
+        f: F,
+    ) -> Option<Rect>
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        if !*open {
+            return None;
+        }
+        let r = self.window_inner(title, &opts, Some(open), f);
         Some(r)
     }
 
     fn window_inner<F>(
         &mut self,
         title: &str,
-        default_pos: Vec2,
-        default_size: Vec2,
+        opts: &WindowOptions,
         closable: Option<&mut bool>,
         f: F,
     ) -> Rect
@@ -352,27 +512,53 @@ impl<'a> Ui<'a> {
 
         let theme = self.theme_rc();
         let tb_h = theme.metrics.titlebar_height;
+        let pad = theme.metrics.panel_padding;
+        let top_pad = tb_h + pad.top * 0.75;
+        let min_w = opts.min_size.x.max(140.0);
+        let min_h = opts.min_size.y.max(tb_h + 36.0);
+        let init_w = resolve_window_dim(opts.default_width, self.viewport.x, 280.0);
+        let init_h = resolve_window_dim(opts.default_height, self.viewport.y, 180.0);
+
         let mut wm = self
             .memory
             .state_mut(win_id, || WindowMemory {
-                pos: default_pos,
-                size: default_size,
+                pos: opts.default_pos,
+                size: Vec2::new(init_w, init_h),
+                user_resized: false,
                 collapsed: false,
             })
             .clone();
 
-        let win_w = wm.size.x.max(140.0).min((self.viewport.x - 8.0).max(140.0));
-        let full_h = if wm.collapsed {
+        let prev_solved = self.memory.prev_rects.get(&win_id.0).copied();
+        let auto_w = !wm.user_resized && matches!(opts.default_width, Dimension::Auto);
+        let auto_h = !wm.user_resized && matches!(opts.default_height, Dimension::Auto);
+
+        let hit_w = if auto_w {
+            prev_solved.map_or(wm.size.x, |r| r.width)
+        } else if wm.user_resized {
+            wm.size.x
+        } else {
+            init_w
+        }
+        .max(min_w)
+        .min((self.viewport.x - 8.0).max(min_w));
+
+        let hit_h = if wm.collapsed {
             tb_h
         } else {
-            wm.size
-                .y
-                .max(tb_h + 36.0)
-                .min((self.viewport.y - 8.0).max(tb_h + 36.0))
+            let raw_h = if auto_h {
+                prev_solved.map_or(wm.size.y, |r| r.height)
+            } else if wm.user_resized {
+                wm.size.y
+            } else {
+                init_h
+            };
+            raw_h.max(min_h).min((self.viewport.y - 8.0).max(min_h))
         };
+
         wm.pos.x = wm.pos.x.clamp(0.0, (self.viewport.x - 80.0).max(0.0));
         wm.pos.y = wm.pos.y.clamp(0.0, (self.viewport.y - tb_h).max(0.0));
-        let mut rect = Rect::new(wm.pos.x, wm.pos.y, win_w, full_h);
+        let mut rect = Rect::new(wm.pos.x, wm.pos.y, hit_w, hit_h);
         let tb_rect = Rect::new(rect.x, rect.y, rect.width, tb_h);
         let toggle_rect = Rect::new(rect.x, rect.y, 30.0, tb_h);
         let close_rect = Rect::new(rect.right() - 28.0, rect.y + 4.0, 22.0, tb_h - 8.0);
@@ -405,11 +591,16 @@ impl<'a> Ui<'a> {
             }
         }
         if !closed_now {
-            if !blocked && toggle_rect.contains(mpos) && self.input.left_pressed {
+            if opts.collapsible && !blocked && toggle_rect.contains(mpos) && self.input.left_pressed
+            {
                 wm.collapsed = !wm.collapsed;
-            } else if !blocked && !wm.collapsed && resize_rect.contains(mpos) {
+            } else if opts.resizable && !blocked && !wm.collapsed && resize_rect.contains(mpos) {
                 *self.cursor = CursorIcon::ResizeNwSe;
                 if self.input.left_pressed {
+                    // Seed current rendered geometry before transitioning from `auto()` to manual
+                    // size so dragging starts smoothly with zero jump.
+                    wm.size = Vec2::new(rect.width, rect.height);
+                    wm.user_resized = true;
                     self.memory.active = Some(resize_id);
                 }
             } else if !blocked && !close_hov && tb_rect.contains(mpos) {
@@ -429,11 +620,12 @@ impl<'a> Ui<'a> {
         if self.memory.active == Some(resize_id) && self.input.left_down && !self.input.left_pressed
         {
             *self.cursor = CursorIcon::ResizeNwSe;
+            wm.user_resized = true;
             wm.size.x = (wm.size.x + self.input.mouse_delta.x)
-                .clamp(160.0, (self.viewport.x - wm.pos.x - 4.0).max(160.0));
+                .clamp(min_w, (self.viewport.x - wm.pos.x - 4.0).max(min_w));
             wm.size.y = (wm.size.y + self.input.mouse_delta.y).clamp(
-                tb_h + 48.0,
-                (self.viewport.y - wm.pos.y - 4.0).max(tb_h + 48.0),
+                min_h.max(tb_h + 48.0),
+                (self.viewport.y - wm.pos.y - 4.0).max(min_h.max(tb_h + 48.0)),
             );
         }
 
@@ -441,15 +633,44 @@ impl<'a> Ui<'a> {
             || self.memory.active == Some(drag_id)
             || self.memory.active == Some(resize_id)
             || over_win;
-        let draw_w = wm.size.x.max(140.0).min((self.viewport.x - 8.0).max(140.0));
+
+        let max_w = (self.viewport.x - wm.pos.x - 4.0).max(min_w);
+        let max_h = (self.viewport.y - wm.pos.y - 4.0).max(min_h);
+        let is_auto_w = !wm.user_resized && matches!(opts.default_width, Dimension::Auto);
+        let is_auto_h = !wm.user_resized && matches!(opts.default_height, Dimension::Auto);
+
+        let body_scroll_content_key = win_id.child("scroll").child("__body").child("h");
+        let prev_content_h = self.memory.get_float(body_scroll_content_key, 0.0);
+        let body_max_h = (max_h - top_pad - pad.bottom).max(24.0);
+        let auto_h_overflows = is_auto_h && prev_content_h > body_max_h + 1.0;
+
+        let draw_w = if is_auto_w {
+            prev_solved.map_or(wm.size.x, |r| r.width)
+        } else if wm.user_resized {
+            wm.size.x
+        } else {
+            init_w
+        }
+        .clamp(min_w, max_w);
+
         let draw_h = if wm.collapsed {
             tb_h
+        } else if is_auto_h {
+            if auto_h_overflows {
+                max_h
+            } else {
+                prev_solved
+                    .map_or(wm.size.y, |r| r.height)
+                    .clamp(min_h, max_h)
+            }
+        } else if wm.user_resized {
+            wm.size.y.clamp(min_h, max_h)
         } else {
-            wm.size
-                .y
-                .max(tb_h + 36.0)
-                .min((self.viewport.y - 8.0).max(tb_h + 36.0))
+            init_h.clamp(min_h, max_h)
         };
+
+        let use_scroll = !wm.collapsed && opts.scrollable && (!is_auto_h || auto_h_overflows);
+
         rect = Rect::new(wm.pos.x, wm.pos.y, draw_w, draw_h);
         self.memory.set_state(win_id, wm.clone());
         self.memory.window_rects.push((win_id, rect));
@@ -460,8 +681,16 @@ impl<'a> Ui<'a> {
         let prev_target = self.draw_target;
         self.draw_target = DrawTarget::Window(layer_idx);
 
-        let pad = theme.metrics.panel_padding;
-        let top_pad = tb_h + pad.top * 0.75;
+        let style_w = if is_auto_w { auto() } else { px(draw_w) };
+        let style_h = if wm.collapsed {
+            px(tb_h)
+        } else if is_auto_h && !auto_h_overflows {
+            auto()
+        } else {
+            px(draw_h)
+        };
+        let min_style_h = if wm.collapsed { tb_h } else { min_h };
+
         let style = LayoutStyle {
             display: Display::Flex,
             flex_direction: FlexDirection::Column,
@@ -473,7 +702,9 @@ impl<'a> Ui<'a> {
                 LengthPercentageAuto::Auto,
                 lpa_px(rect.x),
             ),
-            size: LayoutSize::new(px(rect.width), px(rect.height)),
+            size: LayoutSize::new(style_w, style_h),
+            min_size: LayoutSize::new(px(min_w), px(min_style_h)),
+            max_size: LayoutSize::new(px(max_w), px(max_h)),
             padding: Edges::new(
                 lp_px(top_pad),
                 lp_px(pad.right),
@@ -542,31 +773,41 @@ impl<'a> Ui<'a> {
                 theme.metrics.item_spacing,
                 clip,
             ));
-            f(&mut *self);
-            self.layout_stack.pop();
+            if use_scroll {
+                let body_h = (draw_h - top_pad - pad.bottom).max(24.0);
+                self.scroll_area("__body", body_h, f);
+                self.layout_stack.pop();
+            } else {
+                f(&mut *self);
+                let finished = self.layout_stack.pop().unwrap();
+                let natural_h = (finished.max_extent.y - inner.y).max(0.0);
+                self.memory.set_float(body_scroll_content_key, natural_h);
+            }
             self.id_stack.pop();
             self.current_window_id = prev_win;
 
-            let grip_hi = self.memory.active == Some(resize_id) || resize_rect.contains(mpos);
-            let grip_col = if grip_hi {
-                theme.palette.accent
-            } else {
-                theme.palette.text_muted.with_alpha(0.45)
-            };
-            self.paint_deferred_with_clip(0, move |ctx| {
-                let r = ctx.rect(node);
-                for i in 0..3 {
-                    let d = 4.0 + (i as f32) * 3.5;
-                    ctx.canvas.draw_line(
-                        r.right() - d,
-                        r.bottom() - 3.0,
-                        r.right() - 3.0,
-                        r.bottom() - d,
-                        grip_col,
-                        1.2,
-                    );
-                }
-            });
+            if opts.resizable {
+                let grip_hi = self.memory.active == Some(resize_id) || resize_rect.contains(mpos);
+                let grip_col = if grip_hi {
+                    theme.palette.accent
+                } else {
+                    theme.palette.text_muted.with_alpha(0.45)
+                };
+                self.paint_deferred_with_clip(0, move |ctx| {
+                    let r = ctx.rect(node);
+                    for i in 0..3 {
+                        let d = 4.0 + (i as f32) * 3.5;
+                        ctx.canvas.draw_line(
+                            r.right() - d,
+                            r.bottom() - 3.0,
+                            r.right() - 3.0,
+                            r.bottom() - d,
+                            grip_col,
+                            1.2,
+                        );
+                    }
+                });
+            }
         }
         let _ = self.layout_tree.end();
         self.draw_target = prev_target;

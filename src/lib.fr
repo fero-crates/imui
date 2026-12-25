@@ -65,6 +65,7 @@ mod ui;
 mod widgets;
 
 pub use canvas::{Color, ImageId, Rect};
+pub use containers::WindowOptions;
 pub use context::{Context, Response};
 pub use data_widgets::TableColumn;
 pub use id::WidgetId;
@@ -90,7 +91,7 @@ pub mod prelude {
         JustifySelf, Key, LayoutStyle, LengthPercentage, LengthPercentageAuto, Line,
         MaxTrackSizing, Metrics, MinTrackSizing, Modifiers, MouseButton, Overflow, Padding,
         Palette, Position, Rect, Response, StylePainter, TableColumn, TextInputView, Theme,
-        TrackRepeat, TrackSizing, Ui, WidgetId, WidgetState, auto, fr, lp_pct, lp_px, lpa_auto,
-        lpa_pct, lpa_px, minmax, pct, px, repeat, track_auto, track_pct, track_px,
+        TrackRepeat, TrackSizing, Ui, WidgetId, WidgetState, WindowOptions, auto, fr, lp_pct,
+        lp_px, lpa_auto, lpa_pct, lpa_px, minmax, pct, px, repeat, track_auto, track_pct, track_px,
     };
 }

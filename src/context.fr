@@ -26,56 +26,75 @@ use crate::{
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "font")]
-pub(crate) struct TextMeasurer<'a> {
-    fonts: Option<&'a font::FontCollection>,
+pub(crate) enum TextMeasurer<'a> {
+    None,
+    Fonts(&'a font::FontCollection),
+    Custom(&'a dyn Fn(&str, f32, u32) -> f32),
 }
 
 #[cfg(feature = "font")]
 impl<'a> TextMeasurer<'a> {
     fn none() -> TextMeasurer<'a> {
-        TextMeasurer { fonts: None }
+        TextMeasurer::None
     }
 
     fn with_fonts(fonts: &'a font::FontCollection) -> TextMeasurer<'a> {
-        TextMeasurer { fonts: Some(fonts) }
+        TextMeasurer::Fonts(fonts)
+    }
+
+    fn with_custom(f: &'a dyn Fn(&str, f32, u32) -> f32) -> TextMeasurer<'a> {
+        TextMeasurer::Custom(f)
     }
 
     pub(crate) fn width(&self, text: &str, size: f32, font_id: u32) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
-        if let Some(fc) = self.fonts {
-            if !fc.is_empty() {
-                let style = font::TextStyle {
-                    font_size: size.max(4.0),
-                    font_id: font::FontId(font_id as usize),
-                    line_height: None,
-                    letter_spacing: 0.0,
-                };
-                let layout =
-                    font::TextLayout::compute(fc, text, style, font::LayoutOptions::default());
-                return layout.width();
+        match *self {
+            TextMeasurer::None => estimate_text_width(text, size),
+            TextMeasurer::Fonts(fc) => {
+                if !fc.is_empty() {
+                    let style = font::TextStyle {
+                        font_size: size.max(4.0),
+                        font_id: font::FontId(font_id as usize),
+                        line_height: None,
+                        letter_spacing: 0.0,
+                    };
+                    let layout =
+                        font::TextLayout::compute(fc, text, style, font::LayoutOptions::default());
+                    return layout.width();
+                }
+                estimate_text_width(text, size)
             }
+            TextMeasurer::Custom(f) => f(text, size, font_id),
         }
-        estimate_text_width(text, size)
     }
 }
 
 #[cfg(not(feature = "font"))]
-pub(crate) struct TextMeasurer<'a> {
-    _marker: std::marker::PhantomData<&'a ()>,
+pub(crate) enum TextMeasurer<'a> {
+    None,
+    Custom(&'a dyn Fn(&str, f32, u32) -> f32),
 }
 
 #[cfg(not(feature = "font"))]
 impl<'a> TextMeasurer<'a> {
     fn none() -> TextMeasurer<'a> {
-        TextMeasurer {
-            _marker: std::marker::PhantomData,
-        }
+        TextMeasurer::None
     }
 
-    pub(crate) fn width(&self, text: &str, size: f32, _font_id: u32) -> f32 {
-        estimate_text_width(text, size)
+    fn with_custom(f: &'a dyn Fn(&str, f32, u32) -> f32) -> TextMeasurer<'a> {
+        TextMeasurer::Custom(f)
+    }
+
+    pub(crate) fn width(&self, text: &str, size: f32, font_id: u32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        match *self {
+            TextMeasurer::None => estimate_text_width(text, size),
+            TextMeasurer::Custom(f) => f(text, size, font_id),
+        }
     }
 }
 
@@ -308,18 +327,21 @@ impl Context {
     }
 
     /// Synchronizes frame outputs back to a `window::Window` in one call: updates the OS cursor
-    /// icon, positions the OS IME candidate bar at the focused caret, and writes any copied/cut
-    /// text to the OS clipboard.
+    /// icon, enables/positions the OS IME candidate bar at the focused caret, and writes any
+    /// copied/cut text to the OS clipboard.
     #[cfg(feature = "window")]
     pub fn sync_window(&mut self, win: &mut window::Window) {
         win.set_cursor_icon(self.cursor.to_window_cursor());
         if let Some(ime_r) = self.memory.ime_cursor_rect {
+            win.set_ime_allowed(true);
             win.set_ime_cursor_area(
                 ime_r.x as i32,
                 ime_r.y as i32,
                 ime_r.width.max(1.0) as u32,
                 ime_r.height.max(1.0) as u32,
             );
+        } else {
+            win.set_ime_allowed(false);
         }
         if let Some(copied) = self.input.take_clipboard_output() {
             let _ = win.clipboard_set_text(&copied);
@@ -333,6 +355,30 @@ impl Context {
         F: FnOnce(&mut Ui<'_>),
     {
         self.run_inner(width, height, dt, TextMeasurer::none(), build)
+    }
+
+    /// Runs an immediate-mode UI frame using a custom text-width measurement callback
+    /// `(text, font_size, font_id) -> width`, such as `renderer.measure_text(s, sz, fid).x` for
+    /// exact browser system font or custom shaper caret positioning.
+    pub fn run_with_measurer<F, M>(
+        &mut self,
+        width: f32,
+        height: f32,
+        dt: f32,
+        measure: M,
+        build: F,
+    ) -> &Canvas
+    where
+        F: FnOnce(&mut Ui<'_>),
+        M: Fn(&str, f32, u32) -> f32,
+    {
+        self.run_inner(
+            width,
+            height,
+            dt,
+            TextMeasurer::with_custom(&measure),
+            build,
+        )
     }
 
     /// Runs an immediate-mode UI frame using an exact `font::FontCollection` for TrueType text

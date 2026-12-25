@@ -1552,6 +1552,125 @@ fn test_dynamic_scroll_area_clip_backfill_inside_flex() {
     );
 }
 
+#[test]
+fn test_window_options_auto_height_and_overflow_scroll() {
+    let mut ctx = Context::new();
+    let mut a = true;
+    let mut b = true;
+    let mut c = true;
+    let mut open = true;
+    let mut btn_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+
+    // 1. Default `WindowOptions::at(...)` uses `auto()` height and wraps all widgets with zero
+    //    clipping.
+    let mut win_id = WidgetId::ROOT;
+    for _ in 0..2 {
+        ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+            win_id = WidgetId::ROOT.child("win").child("AutoFit");
+            ui.window_with_open(
+                "AutoFit",
+                WindowOptions::at(Vec2::new(60.0, 40.0)).with_width(px(260.0)),
+                &mut open,
+                |ui| {
+                    ui.muted("Auto-sized window content.");
+                    ui.checkbox("Option A", &mut a);
+                    ui.checkbox("Option B", &mut b);
+                    ui.checkbox("Option C", &mut c);
+                    ui.separator();
+                    btn_rect = ui.primary_button("Apply").rect;
+                },
+            );
+        });
+    }
+    let win_rect = ctx
+        .widget_rect(win_id)
+        .expect("expected solved window rect");
+    assert!(
+        win_rect.height > 200.0,
+        "expected auto-height window to expand to fit children, got {}",
+        win_rect.height
+    );
+    assert!(
+        btn_rect.bottom() <= win_rect.bottom(),
+        "expected bottom button ({}) to fit inside auto-height window ({})",
+        btn_rect.bottom(),
+        win_rect.bottom()
+    );
+
+    // 2. Fixed-height overflowing window automatically scrolls so hidden bottom button becomes
+    //    clickable.
+    let mut ctx2 = Context::new();
+    let mut clicked = false;
+    let mut bottom_btn_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let fixed_opts = WindowOptions::at(Vec2::new(40.0, 40.0)).with_size(240.0, 140.0);
+    for _ in 0..2 {
+        ctx2.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+            ui.window_with("ScrollWin", fixed_opts, |ui| {
+                for i in 0..6 {
+                    ui.label(&format!("Row {}", i));
+                }
+                bottom_btn_rect = ui.primary_button("BottomAction").rect;
+            });
+        });
+    }
+    assert!(
+        bottom_btn_rect.bottom() > 180.0,
+        "expected bottom button initially below 140px fixed window, got {}",
+        bottom_btn_rect.bottom()
+    );
+
+    // Scroll down inside the window body
+    let mut btn_id = WidgetId::ROOT;
+    ctx2.input_mut().set_mouse_pos(120.0, 120.0);
+    ctx2.input_mut().add_scroll(0.0, -240.0);
+    ctx2.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.window_with("ScrollWin", fixed_opts, |ui| {
+            for i in 0..6 {
+                ui.label(&format!("Row {}", i));
+            }
+            btn_id = ui.primary_button("BottomAction").id;
+        });
+    });
+    let scrolled_btn = ctx2
+        .widget_rect(btn_id)
+        .expect("expected solved scrolled button rect");
+    assert!(
+        scrolled_btn.bottom() <= 180.0,
+        "expected bottom button to scroll inside 140px window (y=40..180), got {}",
+        scrolled_btn.bottom()
+    );
+
+    // Click (press + release) the scrolled-into-view bottom button
+    ctx2.input_mut()
+        .set_mouse_pos(scrolled_btn.center().x, scrolled_btn.center().y);
+    ctx2.input_mut().mouse_down(MouseButton::Left);
+    ctx2.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.window_with("ScrollWin", fixed_opts, |ui| {
+            for i in 0..6 {
+                ui.label(&format!("Row {}", i));
+            }
+            if ui.primary_button("BottomAction").clicked {
+                clicked = true;
+            }
+        });
+    });
+    ctx2.input_mut().mouse_up(MouseButton::Left);
+    ctx2.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.window_with("ScrollWin", fixed_opts, |ui| {
+            for i in 0..6 {
+                ui.label(&format!("Row {}", i));
+            }
+            if ui.primary_button("BottomAction").clicked {
+                clicked = true;
+            }
+        });
+    });
+    assert!(
+        clicked,
+        "expected scrolled-into-view button inside fixed-height window to be clickable"
+    );
+}
+
 #[cfg(feature = "software")]
 #[test]
 fn test_imui_with_software_renderer() {

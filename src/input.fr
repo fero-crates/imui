@@ -346,6 +346,7 @@ impl InputState {
                 if *state == window::ElementState::Pressed {
                     let mapped = match key {
                         window::KeyCode::Backspace => Some(Key::Backspace),
+                        window::KeyCode::Delete => Some(Key::Delete),
                         window::KeyCode::Enter => Some(Key::Enter),
                         window::KeyCode::Escape => Some(Key::Escape),
                         window::KeyCode::Tab => Some(Key::Tab),
@@ -354,6 +355,10 @@ impl InputState {
                         window::KeyCode::ArrowRight => Some(Key::ArrowRight),
                         window::KeyCode::ArrowUp => Some(Key::ArrowUp),
                         window::KeyCode::ArrowDown => Some(Key::ArrowDown),
+                        window::KeyCode::Home => Some(Key::Home),
+                        window::KeyCode::End => Some(Key::End),
+                        window::KeyCode::PageUp => Some(Key::PageUp),
+                        window::KeyCode::PageDown => Some(Key::PageDown),
                         window::KeyCode::KeyA => Some(Key::A),
                         window::KeyCode::KeyC => Some(Key::C),
                         window::KeyCode::KeyF => Some(Key::F),
