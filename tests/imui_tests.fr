@@ -1831,3 +1831,86 @@ fn test_wants_pointer_drag_distinguishes_drag_from_click_and_background() {
     );
     assert!(!ctx.wants_pointer_drag());
 }
+
+#[test]
+fn test_scroll_area_ios_momentum_and_rubber_band_bounce() {
+    let mut ctx = Context::new();
+    let panel_r = Rect::new(10.0, 10.0, 220.0, 200.0);
+    let mut row0_y = 0.0f32;
+    let mut any_clicked = false;
+
+    let run_list = |ctx: &mut Context, row0_y: &mut f32, any_clicked: &mut bool| {
+        ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+            ui.panel("p", panel_r, None, |ui| {
+                ui.scroll_area("ios_list", 150.0, |ui| {
+                    for i in 0..24 {
+                        let r = ui.button(&format!("Item {}", i));
+                        if i == 0 {
+                            *row0_y = r.rect.y;
+                        }
+                        if r.clicked {
+                            *any_clicked = true;
+                        }
+                    }
+                });
+            });
+        });
+    };
+
+    run_list(&mut ctx, &mut row0_y, &mut any_clicked);
+    let initial_y = row0_y;
+
+    // 1. Pull downward past top edge -> rubber-band overscroll (row0_y moves DOWN past initial_y)
+    let cx = panel_r.x + 80.0;
+    let cy = panel_r.y + 60.0;
+    ctx.input_mut().set_mouse_pos(cx, cy);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    run_list(&mut ctx, &mut row0_y, &mut any_clicked);
+
+    ctx.input_mut().set_mouse_pos(cx, cy + 40.0);
+    run_list(&mut ctx, &mut row0_y, &mut any_clicked);
+    ctx.input_mut().set_mouse_pos(cx, cy + 80.0);
+    run_list(&mut ctx, &mut row0_y, &mut any_clicked);
+    let overscroll_y = row0_y;
+    assert!(
+        overscroll_y > initial_y + 6.0 && overscroll_y < initial_y + 70.0,
+        "expected damped rubber-band overscroll, initial={}, over={}",
+        initial_y,
+        overscroll_y
+    );
+
+    // Release -> must NOT click child button, and must smoothly spring back to initial_y
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    run_list(&mut ctx, &mut row0_y, &mut any_clicked);
+    assert!(!any_clicked, "drag-scroll must suppress child click on release");
+
+    for _ in 0..90 {
+        run_list(&mut ctx, &mut row0_y, &mut any_clicked);
+    }
+    assert!(
+        (row0_y - initial_y).abs() < 1.0,
+        "expected spring bounce-back to initial_y={}, got {}",
+        initial_y,
+        row0_y
+    );
+
+    // 2. Fast upward flick -> keeps coasting with inertial momentum after release
+    ctx.input_mut().set_mouse_pos(cx, cy + 80.0);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    run_list(&mut ctx, &mut row0_y, &mut any_clicked);
+    ctx.input_mut().set_mouse_pos(cx, cy + 50.0);
+    run_list(&mut ctx, &mut row0_y, &mut any_clicked);
+    ctx.input_mut().set_mouse_pos(cx, cy + 10.0);
+    run_list(&mut ctx, &mut row0_y, &mut any_clicked);
+    let y_at_release = row0_y;
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    for _ in 0..25 {
+        run_list(&mut ctx, &mut row0_y, &mut any_clicked);
+    }
+    assert!(
+        row0_y < y_at_release - 15.0,
+        "expected inertial momentum coast after flick, at_release={}, after={}",
+        y_at_release,
+        row0_y
+    );
+}

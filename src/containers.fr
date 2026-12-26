@@ -149,6 +149,31 @@ fn resolve_window_dim(dim: Dimension, viewport_extent: f32, fallback: f32) -> f3
     }
 }
 
+/// Persistent iOS-style momentum & rubber-band overscroll physics for [`Ui::scroll_area`].
+#[derive(Clone, Debug, Default)]
+struct ScrollAreaPhys {
+    scroll_y: f32,
+    vel_y: f32,
+    pressing: bool,
+    dragging: bool,
+    press_pos: Vec2,
+    last_y: f32,
+    drag_raw_y: f32,
+    vis_t: f32,
+}
+
+/// Apple UIScrollView-style asymptotic rubber-band resistance for overscroll distance `over`.
+#[inline]
+fn rubber_band(over: f32, dim: f32) -> f32 {
+    let d = over.abs();
+    if d <= 0.001 {
+        return 0.0;
+    }
+    let lim = (dim * 0.45).max(48.0);
+    let c = 0.55;
+    over.signum() * (d * c * lim) / (lim + c * d)
+}
+
 impl<'a> Ui<'a> {
     // -----------------------------------------------------------------------
     // Full Flexbox / CSS Grid Layout Containers (powered by `layout`)
@@ -1134,7 +1159,8 @@ impl<'a> Ui<'a> {
         );
     }
 
-    /// Clipped vertical scroll area of fixed `height` with mouse-wheel scrolling and a draggable
+    /// Clipped vertical scroll area of fixed `height` with iOS-style inertial momentum,
+    /// drag-to-scroll, rubber-band overscroll bounce-back, mouse-wheel glide, and a draggable
     /// scrollbar thumb.
     pub fn scroll_area<F>(&mut self, id: &str, height: f32, f: F)
     where
@@ -1145,8 +1171,9 @@ impl<'a> Ui<'a> {
         let avail = self.available_rect();
         let box_h = height.max(24.0);
         let sb_w = theme.metrics.scrollbar_width;
+        let dt = self.memory.frame_dt.clamp(0.001, 0.05);
 
-        let scroll_key = sid.child("y");
+        let phys_key = sid.child("phys");
         let content_key = sid.child("h");
         let grab_key = sid.child("grab");
 
@@ -1169,32 +1196,29 @@ impl<'a> Ui<'a> {
             .copied()
             .unwrap_or(fallback_rect);
 
-        let prev_scroll_y = self.memory.get_float(scroll_key, 0.0);
-        let mut scroll_y = prev_scroll_y;
+        let mut phys = self
+            .memory
+            .state_mut(phys_key, ScrollAreaPhys::default)
+            .clone();
+        let prev_scroll_y = phys.scroll_y;
         let prev_content_h = self.memory.get_float(content_key, rect.height);
         let max_scroll = (prev_content_h - rect.height).max(0.0);
 
         let mpos = self.input.mouse_pos;
         let blocked = self.is_blocked_at(mpos);
-        if self.is_enabled()
-            && !blocked
-            && rect.contains(mpos)
-            && self.input.scroll_delta.y.abs() > 0.01
-        {
-            scroll_y = (scroll_y - self.input.scroll_delta.y).clamp(0.0, max_scroll);
-        }
-
         let need_sb = prev_content_h > rect.height + 1.0;
         let sb_id = sid.child("thumb");
         let track = Rect::new(rect.right() - sb_w, rect.y + 2.0, sb_w, rect.height - 4.0);
         let hit_track = Rect::new(track.x - 2.0, track.y, track.width + 4.0, track.height);
         let mut sb_state = WidgetState::default();
+        let mut thumb_active = false;
 
         if need_sb {
             let frac = (rect.height / prev_content_h).clamp(0.12, 1.0);
             let thumb_h = (track.height * frac).max(18.0);
             let travel = (track.height - thumb_h).max(1.0);
-            let cur_thumb_y = track.y + (scroll_y / max_scroll.max(1.0)) * travel;
+            let cur_thumb_y =
+                track.y + (phys.scroll_y.clamp(0.0, max_scroll) / max_scroll.max(1.0)) * travel;
 
             let (resp, st) = self.interact_rect(sb_id, hit_track, CursorIcon::Grab);
             sb_state = st;
@@ -1207,11 +1231,129 @@ impl<'a> Ui<'a> {
                 self.memory.set_float(grab_key, grab_off);
             }
             if resp.active && self.input.left_down {
+                thumb_active = true;
                 let grab_off = self.memory.get_float(grab_key, thumb_h * 0.5);
                 let target_t = ((mpos.y - track.y - grab_off) / travel).clamp(0.0, 1.0);
-                scroll_y = target_t * max_scroll;
+                phys.scroll_y = target_t * max_scroll;
+                phys.vel_y = 0.0;
+                phys.pressing = false;
+                phys.dragging = false;
+                phys.vis_t = 1.15;
             }
         }
+
+        // Direct iOS-style content drag-to-scroll (activates after 6px vertical drag so clicks
+        // work)
+        if !thumb_active && self.is_enabled() && need_sb {
+            if self.input.left_pressed
+                && !blocked
+                && rect.contains(mpos)
+                && !hit_track.contains(mpos)
+            {
+                phys.pressing = true;
+                phys.dragging = false;
+                phys.press_pos = mpos;
+                phys.last_y = mpos.y;
+                phys.drag_raw_y = phys.scroll_y;
+                phys.vel_y = 0.0;
+            }
+            if phys.pressing && self.input.left_down {
+                if !phys.dragging {
+                    let moved_y = (mpos.y - phys.press_pos.y).abs();
+                    let moved_x = (mpos.x - phys.press_pos.x).abs();
+                    if moved_y > 6.0 && moved_y >= moved_x * 0.85 {
+                        phys.dragging = true;
+                        phys.drag_raw_y = phys.scroll_y;
+                        phys.last_y = mpos.y;
+                        self.memory.active = None;
+                    }
+                }
+                if phys.dragging {
+                    let dy = mpos.y - phys.last_y;
+                    phys.last_y = mpos.y;
+                    phys.drag_raw_y -= dy;
+                    phys.scroll_y = if phys.drag_raw_y < 0.0 {
+                        rubber_band(phys.drag_raw_y, rect.height)
+                    } else if phys.drag_raw_y > max_scroll {
+                        max_scroll + rubber_band(phys.drag_raw_y - max_scroll, rect.height)
+                    } else {
+                        phys.drag_raw_y
+                    };
+                    let inst_v = (-dy / dt).clamp(-3600.0, 3600.0);
+                    phys.vel_y = phys.vel_y * 0.42 + inst_v * 0.58;
+                    phys.vis_t = 1.15;
+                    *self.cursor = CursorIcon::Grabbing;
+                }
+            } else if phys.pressing {
+                if phys.dragging {
+                    self.memory.active = None;
+                    if phys.vel_y.abs() < 45.0 {
+                        phys.vel_y = 0.0;
+                    }
+                }
+                phys.pressing = false;
+                phys.dragging = false;
+            }
+        } else if !self.input.left_down {
+            phys.pressing = false;
+            phys.dragging = false;
+        }
+
+        // Mouse-wheel inertial glide + gentle edge rubber-band bounce
+        if self.is_enabled()
+            && !blocked
+            && need_sb
+            && rect.contains(mpos)
+            && self.input.scroll_delta.y.abs() > 0.01
+        {
+            let dy = -self.input.scroll_delta.y;
+            let pushing_out =
+                (phys.scroll_y <= 0.0 && dy < 0.0) || (phys.scroll_y >= max_scroll && dy > 0.0);
+            let direct = if pushing_out { 0.28 } else { 0.48 };
+            phys.scroll_y += dy * direct;
+            let vel_boost = if pushing_out { 4.2 } else { 9.2 };
+            phys.vel_y = (phys.vel_y + dy * vel_boost).clamp(-3200.0, 3200.0);
+            let max_over = (rect.height * 0.32).max(36.0);
+            phys.scroll_y = phys.scroll_y.clamp(-max_over, max_scroll + max_over);
+            phys.vis_t = 1.15;
+        }
+
+        // Inertial coasting & critically-damped iOS spring bounce-back
+        if !phys.dragging && !thumb_active {
+            if !need_sb {
+                phys.scroll_y = 0.0;
+                phys.vel_y = 0.0;
+                phys.vis_t = 0.0;
+            } else if phys.scroll_y < 0.0 || phys.scroll_y > max_scroll {
+                let target = if phys.scroll_y < 0.0 { 0.0 } else { max_scroll };
+                let disp = phys.scroll_y - target;
+                if disp * phys.vel_y > 0.0 {
+                    phys.vel_y *= (-14.0 * dt).exp();
+                }
+                let acc = -210.0 * disp - 29.0 * phys.vel_y;
+                phys.vel_y += acc * dt;
+                phys.scroll_y += phys.vel_y * dt;
+                let max_over = (rect.height * 0.36).max(40.0);
+                phys.scroll_y = phys.scroll_y.clamp(-max_over, max_scroll + max_over);
+                if (phys.scroll_y - target).abs() < 0.35 && phys.vel_y.abs() < 8.0 {
+                    phys.scroll_y = target;
+                    phys.vel_y = 0.0;
+                }
+                phys.vis_t = phys.vis_t.max(0.65);
+            } else if phys.vel_y.abs() > 0.5 {
+                phys.scroll_y += phys.vel_y * dt;
+                phys.vel_y *= (-3.8 * dt).exp();
+                if phys.vel_y.abs() < 5.0 {
+                    phys.vel_y = 0.0;
+                }
+                phys.vis_t = phys.vis_t.max(0.75);
+            } else if phys.vis_t > 0.0 {
+                phys.vis_t = (phys.vis_t - dt).max(0.0);
+            }
+        }
+
+        let mut scroll_y = phys.scroll_y;
+        sb_state.hover_t = sb_state.hover_t.max((phys.vis_t / 0.55).clamp(0.0, 1.0));
 
         let content_w = if need_sb {
             (rect.width - sb_w - 6.0).max(10.0)
@@ -1293,14 +1435,17 @@ impl<'a> Ui<'a> {
             if let Some(fr) = self.focused_child_rect {
                 if fr.y < rect.y {
                     scroll_y -= rect.y - fr.y + 4.0;
+                    phys.vel_y = 0.0;
                 } else if fr.bottom() > rect.bottom() {
                     scroll_y += fr.bottom() - rect.bottom() + 4.0;
+                    phys.vel_y = 0.0;
                 }
             }
+            scroll_y = scroll_y.clamp(0.0, new_max.max(max_scroll));
         }
         self.focused_child_rect = prev_focused_child;
-        scroll_y = scroll_y.clamp(0.0, new_max.max(max_scroll));
-        self.memory.set_float(scroll_key, scroll_y);
+        phys.scroll_y = scroll_y;
+        *self.memory.state_mut(phys_key, ScrollAreaPhys::default) = phys;
 
         self.paint_deferred_with_clip(parent_clip_id, move |ctx| {
             let r = ctx.rect(outer_node);
@@ -1310,7 +1455,15 @@ impl<'a> Ui<'a> {
                 let tr = Rect::new(r.right() - sw, r.y + 2.0, sw, r.height - 4.0);
                 let ms = (ch - r.height).max(1.0);
                 let frac = (r.height / ch).clamp(0.12, 1.0);
-                let th = (tr.height * frac).max(18.0);
+                let over = if scroll_y < 0.0 {
+                    -scroll_y
+                } else if scroll_y > ms {
+                    scroll_y - ms
+                } else {
+                    0.0
+                };
+                let base_th = (tr.height * frac).max(18.0);
+                let th = (base_th - over * 0.35).max(12.0);
                 let travel = (tr.height - th).max(1.0);
                 let thumb = Rect::new(
                     tr.x,
