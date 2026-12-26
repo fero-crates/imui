@@ -377,13 +377,13 @@ impl<'a> Ui<'a> {
     // -----------------------------------------------------------------------
 
     /// Draws a docked/fixed panel at `rect` with optional `title` and lays out `f` inside it.
+    ///
+    /// Pass `rect.width <= 0.0` or `rect.height <= 0.0` to let `imui`'s layout engine
+    /// automatically size that axis from the panel's contents and return the resolved `Rect`.
     pub fn panel<F>(&mut self, id: &str, rect: Rect, title: Option<&str>, f: F) -> Rect
     where
         F: FnOnce(&mut Ui<'a>),
     {
-        if rect.contains(self.input.mouse_pos) {
-            self.memory.pointer_over_ui = true;
-        }
         let theme = self.theme_rc();
         let pad = theme.metrics.panel_padding;
         let top_off = if title.is_some() {
@@ -393,6 +393,33 @@ impl<'a> Ui<'a> {
         };
 
         let child_id = self.current_id().child(id);
+        let clip_key = child_id.child("__clip");
+        let auto_w = rect.width <= 0.0;
+        let auto_h = rect.height <= 0.0;
+        let avail = self.cur_layout().clip;
+        let fallback_rect = Rect::new(
+            rect.x,
+            rect.y,
+            if auto_w {
+                (avail.right() - rect.x).max(1.0)
+            } else {
+                rect.width
+            },
+            if auto_h {
+                (avail.bottom() - rect.y).max(1.0)
+            } else {
+                rect.height
+            },
+        );
+        let resolved_rect = if auto_w || auto_h {
+            self.resolved_hit_clip(clip_key, fallback_rect)
+        } else {
+            rect
+        };
+        if resolved_rect.contains(self.input.mouse_pos) {
+            self.memory.pointer_over_ui = true;
+        }
+
         let style = LayoutStyle {
             display: Display::Flex,
             flex_direction: FlexDirection::Column,
@@ -404,7 +431,10 @@ impl<'a> Ui<'a> {
                 LengthPercentageAuto::Auto,
                 lpa_px(rect.x),
             ),
-            size: LayoutSize::new(px(rect.width), px(rect.height)),
+            size: LayoutSize::new(
+                if auto_w { auto() } else { px(rect.width) },
+                if auto_h { auto() } else { px(rect.height) },
+            ),
             padding: Edges::new(
                 lp_px(top_off),
                 lp_px(pad.right),
@@ -427,7 +457,6 @@ impl<'a> Ui<'a> {
                 .paint_panel(ctx.canvas, r, &panel_theme, title_owned.as_deref());
         });
 
-        let clip_key = child_id.child("__clip");
         let clip_id = self.push_clip_entry(ClipEntry {
             parent: Some(parent_clip_id),
             kind: ClipKind::Node(node),
@@ -436,10 +465,10 @@ impl<'a> Ui<'a> {
         let inner = Rect::new(
             rect.x + pad.left,
             rect.y + top_off,
-            (rect.width - pad.left - pad.right).max(1.0),
-            (rect.height - top_off - pad.bottom).max(1.0),
+            (resolved_rect.width - pad.left - pad.right).max(1.0),
+            (resolved_rect.height - top_off - pad.bottom).max(1.0),
         );
-        let fallback_clip = self.cur_layout().clip.intersect(rect);
+        let fallback_clip = avail.intersect(fallback_rect);
         let clip = self.resolved_hit_clip(clip_key, fallback_clip);
 
         self.id_stack.push(child_id);
@@ -454,7 +483,7 @@ impl<'a> Ui<'a> {
         self.layout_stack.pop();
         self.id_stack.pop();
         let _ = self.layout_tree.end();
-        rect
+        resolved_rect
     }
 
     /// Draws a draggable, collapsible, resizable, click-to-front floating window at its remembered
