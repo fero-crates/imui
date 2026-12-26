@@ -59,3 +59,65 @@ fn bench_imui_studio_frame_layout(b: &mut Bencher) {
         black_box(canvas.draw_batch_count());
     });
 }
+
+#[bench]
+fn bench_imui_virtual_list_and_table(b: &mut Bencher) {
+    let mut ctx = Context::new();
+    let cols = [
+        TableColumn::new("#", 48.0),
+        TableColumn::flex("Entity"),
+        TableColumn::new("Power", 64.0),
+    ];
+
+    b.iter(|| {
+        let canvas = ctx.run(1024.0, 768.0, 1.0 / 60.0, |ui| {
+            ui.panel(
+                "data",
+                Rect::new(16.0, 16.0, 992.0, 736.0),
+                Some("VIRTUALIZED DATA"),
+                |ui| {
+                    ui.table("tbl", &cols, 50_000, 24.0, 320.0, |ui, row, col| {
+                        if col == 0 {
+                            ui.muted(&format!("{:05}", row));
+                        } else if col == 1 {
+                            ui.label(&format!("Relic #{}", row));
+                        } else {
+                            ui.label_colored("420", ui.theme().palette.accent);
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.virtual_list("vlist", 100_000, 22.0, 300.0, |ui, row| {
+                        ui.muted(&format!("[{:06}]", row));
+                        ui.label(&format!("Tick event #{}", row));
+                    });
+                },
+            );
+        });
+        black_box(canvas.draw_batch_count());
+    });
+}
+
+#[bench]
+fn bench_imui_text_edit_frame(b: &mut Bencher) {
+    let mut ctx = Context::new();
+    let mut title = "Fero Immediate-Mode UI Editor".to_string();
+    let mut notes = "Line 1: Flexbox and CSS Grid in a single frame.\nLine 2: Drag selection and keyboard navigation.\nLine 3: Live IME composition and clipboard support.\nLine 4: Word and CJK wrapping benchmark.".to_string();
+
+    b.iter(|| {
+        let canvas = ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+            ui.panel(
+                "editor",
+                Rect::new(16.0, 16.0, 460.0, 420.0),
+                Some("TEXT EDITOR"),
+                |ui| {
+                    ui.text_input("title", "Title...", &mut title);
+                    ui.label_wrapped(
+                        "Multi-line wrapped description testing word boundaries and CJK text measurement across repeated frames.",
+                    );
+                    ui.text_area("notes", "Write notes...", &mut notes, 220.0);
+                },
+            );
+        });
+        black_box(canvas.draw_batch_count());
+    });
+}

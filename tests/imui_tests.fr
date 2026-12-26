@@ -1,5 +1,8 @@
 use canvas::{Canvas, Paint};
-use imui::prelude::*;
+use imui::{
+    layout::{Edges, LengthPercentage, Line, fr, lp_px, pct, px, track_px},
+    prelude::*,
+};
 use math::Vec2;
 
 struct CustomGamePainter {

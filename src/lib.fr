@@ -64,34 +64,37 @@ mod theme;
 mod ui;
 mod widgets;
 
+/// Re-exported `layout` crate types and helpers for CSS Flexbox, Grid, and Block layout styling.
+pub mod layout {
+    pub use ::layout::{
+        AlignContent, AlignItems, AlignSelf, BoxSizing, Dimension, Display, Edges, FlexDirection,
+        FlexWrap, GridAutoFlow, GridPlacement, GridTemplate, GridTrack, JustifyContent,
+        JustifyItems, JustifySelf, LengthPercentage, LengthPercentageAuto, Line, MaxTrackSizing,
+        MinTrackSizing, Overflow, Position, Style, TrackRepeat, TrackSizing, auto, fr, lp_pct,
+        lp_px, lpa_auto, lpa_pct, lpa_px, minmax, pct, px, repeat, track_auto, track_pct, track_px,
+    };
+}
+
+pub use ::layout::{AlignItems, Dimension, GridTrack, JustifyContent, Style as LayoutStyle};
 pub use canvas::{Color, ImageId, Rect};
 pub use containers::WindowOptions;
 pub use context::{Context, Response};
 pub use data_widgets::TableColumn;
 pub use id::WidgetId;
 pub use input::{CursorIcon, InputState, Key, Modifiers, MouseButton};
-pub use layout::{
-    AlignContent, AlignItems, AlignSelf, BoxSizing, Dimension, Display, Edges, FlexDirection,
-    FlexWrap, GridAutoFlow, GridPlacement, GridTemplate, GridTrack, JustifyContent, JustifyItems,
-    JustifySelf, LengthPercentage, LengthPercentageAuto, Line, MaxTrackSizing, MinTrackSizing,
-    Overflow, Position, Style as LayoutStyle, TrackRepeat, TrackSizing, auto, fr, lp_pct, lp_px,
-    lpa_auto, lpa_pct, lpa_px, minmax, pct, px, repeat, track_auto, track_pct, track_px,
-};
 pub use painter::{DefaultPainter, StylePainter, TextInputView};
 pub use theme::{ButtonKind, Easing, Metrics, Padding, Palette, Theme, WidgetState};
 pub use ui::Ui;
 
-/// Curated imports for immediate-mode UI construction, Flexbox/Grid layout styling, theming, and
-/// input handling.
+/// Curated imports for immediate-mode UI construction, theming, and input handling.
+///
+/// For the full set of CSS Flexbox/Grid types and sizing helpers (`px`, `pct`, `auto`, `fr`,
+/// `Edges`, `Line`, etc.), import from [`crate::layout`].
 pub mod prelude {
     pub use crate::{
-        AlignContent, AlignItems, AlignSelf, ButtonKind, Color, Context, CursorIcon,
-        DefaultPainter, Dimension, Display, Easing, Edges, FlexDirection, FlexWrap, GridAutoFlow,
-        GridPlacement, GridTemplate, GridTrack, ImageId, InputState, JustifyContent, JustifyItems,
-        JustifySelf, Key, LayoutStyle, LengthPercentage, LengthPercentageAuto, Line,
-        MaxTrackSizing, Metrics, MinTrackSizing, Modifiers, MouseButton, Overflow, Padding,
-        Palette, Position, Rect, Response, StylePainter, TableColumn, TextInputView, Theme,
-        TrackRepeat, TrackSizing, Ui, WidgetId, WidgetState, WindowOptions, auto, fr, lp_pct,
-        lp_px, lpa_auto, lpa_pct, lpa_px, minmax, pct, px, repeat, track_auto, track_pct, track_px,
+        AlignItems, ButtonKind, Color, Context, CursorIcon, DefaultPainter, Dimension, Easing,
+        GridTrack, ImageId, InputState, JustifyContent, Key, LayoutStyle, Metrics, Modifiers,
+        MouseButton, Padding, Palette, Rect, Response, StylePainter, TableColumn, TextInputView,
+        Theme, Ui, WidgetId, WidgetState, WindowOptions,
     };
 }

@@ -25,7 +25,7 @@ use crate::{
 ///
 /// # Examples
 /// ```fero
-/// use imui::prelude::*;
+/// use imui::{layout::px, prelude::*};
 /// use math::Vec2;
 ///
 /// let mut ctx = Context::new();
