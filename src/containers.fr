@@ -1261,6 +1261,7 @@ impl<'a> Ui<'a> {
             }
             if resp.active && self.input.left_down {
                 thumb_active = true;
+                self.memory.pointer_dragging = true;
                 let grab_off = self.memory.get_float(grab_key, thumb_h * 0.5);
                 let target_t = ((mpos.y - track.y - grab_off) / travel).clamp(0.0, 1.0);
                 phys.scroll_y = target_t * max_scroll;
@@ -1298,6 +1299,7 @@ impl<'a> Ui<'a> {
                     }
                 }
                 if phys.dragging {
+                    self.memory.pointer_dragging = true;
                     let dy = mpos.y - phys.last_y;
                     phys.last_y = mpos.y;
                     phys.drag_raw_y -= dy;

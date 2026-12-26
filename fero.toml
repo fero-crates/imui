@@ -1,6 +1,6 @@
 [package]
 name = "imui"
-version = "0.4.0"
+version = "0.4.1"
 description = "Modern customizable immediate-mode UI library with cross-frame memory, flexible layouts, and pluggable StylePainter built on canvas for Fero"
 license = "MIT"
 repository = "https://github.com/fero-crates/imui"

@@ -1914,3 +1914,26 @@ fn test_scroll_area_ios_momentum_and_rubber_band_bounce() {
         row0_y
     );
 }
+
+#[test]
+fn test_panel_auto_sizes_height_when_zero() {
+    let mut ctx = Context::new();
+    let mut resolved = Rect::new(0.0, 0.0, 0.0, 0.0);
+
+    for _ in 0..2 {
+        ctx.run(400.0, 400.0, 1.0 / 60.0, |ui| {
+            resolved = ui.panel("auto_h", Rect::new(16.0, 20.0, 220.0, 0.0), None, |ui| {
+                ui.label("Row 1");
+                ui.label("Row 2");
+                ui.button("Action");
+            });
+        });
+    }
+
+    assert!((resolved.width - 220.0).abs() < 1.0);
+    assert!(
+        resolved.height > 60.0 && resolved.height < 200.0,
+        "expected auto-sized panel height to wrap contents, got {}",
+        resolved.height
+    );
+}
