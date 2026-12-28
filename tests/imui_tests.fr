@@ -1937,3 +1937,27 @@ fn test_panel_auto_sizes_height_when_zero() {
         resolved.height
     );
 }
+
+#[cfg(feature = "window")]
+#[test]
+fn test_window_wheel_line_vs_pixel_scaling() {
+    let mut input = InputState::new();
+    input.handle_window_event(&window::Event::MouseWheel {
+        delta_x: 1.0,
+        delta_y: -2.0,
+        unit: window::ScrollUnit::Line,
+    });
+    assert!(!input.scroll_precise);
+    assert!((input.scroll_delta.x - 24.0).abs() < 1e-4);
+    assert!((input.scroll_delta.y + 48.0).abs() < 1e-4);
+
+    let mut pixel_input = InputState::new();
+    pixel_input.handle_window_event(&window::Event::MouseWheel {
+        delta_x: 6.5,
+        delta_y: -12.0,
+        unit: window::ScrollUnit::Pixel,
+    });
+    assert!(pixel_input.scroll_precise);
+    assert!((pixel_input.scroll_delta.x - 6.5).abs() < 1e-4);
+    assert!((pixel_input.scroll_delta.y + 12.0).abs() < 1e-4);
+}

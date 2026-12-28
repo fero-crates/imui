@@ -138,6 +138,9 @@ pub struct InputState {
     pub mouse_delta: Vec2,
     /// Mouse wheel / trackpad scroll delta accumulated this frame (in logical pixels).
     pub scroll_delta: Vec2,
+    /// `true` when this frame's scroll delta came from a continuous pixel-accurate device
+    /// (such as a macOS trackpad) that already provides smooth OS-level scrolling.
+    pub scroll_precise: bool,
     /// Whether the left mouse button is currently held down.
     pub left_down: bool,
     /// Whether the left mouse button was pressed during this frame.
@@ -180,6 +183,7 @@ impl InputState {
             mouse_pos: Vec2::new(-10000.0, -10000.0),
             mouse_delta: Vec2::ZERO,
             scroll_delta: Vec2::ZERO,
+            scroll_precise: false,
             left_down: false,
             left_pressed: false,
             left_released: false,
@@ -259,6 +263,13 @@ impl InputState {
         self.scroll_delta.y += dy;
     }
 
+    /// Accumulates continuous pixel-accurate trackpad scroll delta in logical pixels.
+    pub fn add_precise_scroll(&mut self, dx: f32, dy: f32) {
+        self.scroll_delta.x += dx;
+        self.scroll_delta.y += dy;
+        self.scroll_precise = true;
+    }
+
     /// Records a pressed navigation/editing [`Key`].
     pub fn press_key(&mut self, key: Key) {
         self.keys_pressed.push(key);
@@ -300,6 +311,7 @@ impl InputState {
     pub(crate) fn end_frame(&mut self) {
         self.mouse_delta = Vec2::ZERO;
         self.scroll_delta = Vec2::ZERO;
+        self.scroll_precise = false;
         self.left_pressed = false;
         self.left_released = false;
         self.right_pressed = false;
@@ -329,9 +341,18 @@ impl InputState {
                     }
                 }
             }
-            window::Event::MouseWheel { delta_x, delta_y } => {
-                self.add_scroll((*delta_x as f32) * 24.0, (*delta_y as f32) * 24.0);
-            }
+            window::Event::MouseWheel {
+                delta_x,
+                delta_y,
+                unit,
+            } => match unit {
+                window::ScrollUnit::Line => {
+                    self.add_scroll((*delta_x as f32) * 24.0, (*delta_y as f32) * 24.0);
+                }
+                window::ScrollUnit::Pixel => {
+                    self.add_precise_scroll(*delta_x as f32, *delta_y as f32);
+                }
+            },
             window::Event::KeyboardInput {
                 key,
                 state,

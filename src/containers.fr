@@ -1340,10 +1340,17 @@ impl<'a> Ui<'a> {
             let dy = -self.input.scroll_delta.y;
             let pushing_out =
                 (phys.scroll_y <= 0.0 && dy < 0.0) || (phys.scroll_y >= max_scroll && dy > 0.0);
-            let direct = if pushing_out { 0.28 } else { 0.48 };
-            phys.scroll_y += dy * direct;
-            let vel_boost = if pushing_out { 4.2 } else { 9.2 };
-            phys.vel_y = (phys.vel_y + dy * vel_boost).clamp(-3200.0, 3200.0);
+            if self.input.scroll_precise {
+                // Trackpad/precision pixel deltas already carry native OS smoothness & momentum.
+                let direct = if pushing_out { 0.35 } else { 1.0 };
+                phys.scroll_y += dy * direct;
+                phys.vel_y = 0.0;
+            } else {
+                let direct = if pushing_out { 0.28 } else { 0.48 };
+                phys.scroll_y += dy * direct;
+                let vel_boost = if pushing_out { 4.2 } else { 9.2 };
+                phys.vel_y = (phys.vel_y + dy * vel_boost).clamp(-3200.0, 3200.0);
+            }
             let max_over = (rect.height * 0.32).max(36.0);
             phys.scroll_y = phys.scroll_y.clamp(-max_over, max_scroll + max_over);
             phys.vis_t = 1.15;
