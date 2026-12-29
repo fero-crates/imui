@@ -1472,13 +1472,18 @@ impl<'a> Ui<'a> {
         picked
     }
 
-    /// Attaches a floating hover tooltip to `resp` (rendered on top of all panels in the overlay
-    /// layer, inheriting the active scoped [`crate::Theme`]).
+    /// Attaches an anchored hover tooltip steadily beside `resp.rect` while `resp.hovered` is
+    /// `true` (automatically flipping inside the viewport without following pointer
+    /// micro-movements).
     pub fn tooltip(&mut self, resp: &Response, text: &str) {
         if resp.hovered && !text.is_empty() {
-            let pos = Vec2::new(self.input.mouse_pos.x + 14.0, self.input.mouse_pos.y + 18.0);
+            let anchor = resp.rect;
             let text_owned = text.to_string();
             let theme = self.theme_rc();
+            let opts = crate::tooltip::TooltipOptions {
+                lock_delay: 0.0,
+                ..crate::tooltip::TooltipOptions::default()
+            };
             self.push_overlay(move |ov| {
                 let tw = ov.measure_text(
                     &text_owned,
@@ -1486,10 +1491,14 @@ impl<'a> Ui<'a> {
                     theme.metrics.font_id,
                 ) + 20.0;
                 let th = 26.0f32;
-                let tx = pos.x.clamp(6.0, (ov.viewport.x - tw - 6.0).max(6.0));
-                let ty = pos.y.clamp(6.0, (ov.viewport.y - th - 6.0).max(6.0));
+                let rect = crate::tooltip::compute_tooltip_rect(
+                    anchor,
+                    Vec2::new(tw, th),
+                    opts,
+                    ov.viewport,
+                );
                 ov.painter
-                    .paint_tooltip(ov.canvas, Rect::new(tx, ty, tw, th), &text_owned, &theme);
+                    .paint_tooltip(ov.canvas, rect, &text_owned, &theme);
             });
         }
     }

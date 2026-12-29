@@ -21,6 +21,41 @@ struct AnimEntry {
     last_frame: u64,
 }
 
+/// Persistent state for the active anchored/lockable tooltip.
+#[derive(Clone, Debug)]
+pub(crate) struct TooltipMemory {
+    pub(crate) active_id: Option<WidgetId>,
+    pub(crate) anchor: Rect,
+    pub(crate) rect: Rect,
+    pub(crate) lock_t: f32,
+    pub(crate) locked: bool,
+    pub(crate) grace_t: f32,
+    pub(crate) seen_this_frame: bool,
+}
+
+impl TooltipMemory {
+    pub(crate) fn new() -> TooltipMemory {
+        TooltipMemory {
+            active_id: None,
+            anchor: Rect::new(0.0, 0.0, 0.0, 0.0),
+            rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            lock_t: 0.0,
+            locked: false,
+            grace_t: 0.0,
+            seen_this_frame: false,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.active_id = None;
+        self.rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+        self.lock_t = 0.0;
+        self.locked = false;
+        self.grace_t = 0.0;
+        self.seen_this_frame = false;
+    }
+}
+
 /// Cross-frame state store owned by [`crate::Context`].
 ///
 /// Framework-level interaction state (`hot`, `active`, `focused`, `open_popup`, `window_z_order`,
@@ -56,6 +91,7 @@ pub(crate) struct Memory {
     pub(crate) prev_modal_active: bool,
     pub(crate) modal_active: bool,
     pub(crate) popup_rect: Option<Rect>,
+    pub(crate) tooltip: TooltipMemory,
 }
 
 impl Memory {
@@ -89,6 +125,7 @@ impl Memory {
             prev_modal_active: false,
             modal_active: false,
             popup_rect: None,
+            tooltip: TooltipMemory::new(),
         }
     }
 
@@ -107,6 +144,10 @@ impl Memory {
         self.selectable_arrow_activated = None;
         self.prev_modal_active = self.modal_active;
         self.modal_active = false;
+        if !self.tooltip.seen_this_frame {
+            self.tooltip.clear();
+        }
+        self.tooltip.seen_this_frame = false;
 
         if self.frame_index % GC_INTERVAL_FRAMES == 0 {
             self.gc_stale(DEFAULT_STALE_TTL_FRAMES);

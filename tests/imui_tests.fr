@@ -2206,3 +2206,229 @@ fn test_rich_label_wrapped_multiline_link_and_disabled_scope() {
     assert!(dis_res.clicked_link.is_none());
     assert_ne!(ctx.cursor_icon(), CursorIcon::Pointer);
 }
+
+#[test]
+fn test_rich_tooltip_anchored_lock_progress_hyperlink_click_and_passthrough_guard() {
+    let mut ctx = Context::new();
+    let tip = RichText::new()
+        .text("See ")
+        .link("Purifier", "codex:building:purifier")
+        .text(" for clean water.");
+    let opts = TooltipOptions {
+        placement: TooltipAnchor::Above,
+        gap: 8.0,
+        max_width: 280.0,
+        lockable: true,
+        lock_delay: 0.30,
+        unlock_grace: 0.20,
+        middle_click_lock: true,
+    };
+
+    let mut trigger_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut covered_btn_clicks = 0u32;
+
+    // Frame 1: measure trigger rect (placed below a covered button so Above tooltip overlaps it)
+    ctx.run(500.0, 320.0, 0.05, |ui| {
+        ui.panel("p", Rect::new(40.0, 60.0, 260.0, 180.0), None, |ui| {
+            if ui.button("Covered Button Above").clicked {
+                covered_btn_clicks += 1;
+            }
+            ui.add_space(16.0);
+            let r = ui.button("Trigger");
+            trigger_rect = r.rect;
+            let _ = ui.rich_tooltip_with(&r, tip.segments(), opts);
+        });
+    });
+
+    // Frame 2..4: hover trigger at two different x offsets; tooltip rect must stay anchored fixed!
+    let mut first_tip_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut moved_tip_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    ctx.input_mut()
+        .set_mouse_pos(trigger_rect.x + 6.0, trigger_rect.center().y);
+    ctx.run(500.0, 320.0, 0.10, |ui| {
+        ui.panel("p", Rect::new(40.0, 60.0, 260.0, 180.0), None, |ui| {
+            let _ = ui.button("Covered Button Above");
+            ui.add_space(16.0);
+            let r = ui.button("Trigger");
+            first_tip_rect = ui.rich_tooltip_with(&r, tip.segments(), opts).response.rect;
+        });
+    });
+    assert!(first_tip_rect.width > 40.0);
+    assert!(first_tip_rect.bottom() <= trigger_rect.y);
+
+    // Move mouse horizontally within trigger -> tooltip stays rock-solid fixed at exact same rect
+    ctx.input_mut()
+        .set_mouse_pos(trigger_rect.right() - 6.0, trigger_rect.center().y);
+    for _ in 0..4 {
+        ctx.run(500.0, 320.0, 0.10, |ui| {
+            ui.panel("p", Rect::new(40.0, 60.0, 260.0, 180.0), None, |ui| {
+                let _ = ui.button("Covered Button Above");
+                ui.add_space(16.0);
+                let r = ui.button("Trigger");
+                moved_tip_rect = ui.rich_tooltip_with(&r, tip.segments(), opts).response.rect;
+            });
+        });
+    }
+    assert_eq!(first_tip_rect, moved_tip_rect);
+
+    // Now tooltip is locked (0.40s >= 0.30s). Move pointer off trigger into tooltip over
+    // "Purifier". Compute exact link center inside tooltip.
+    let link_x = moved_tip_rect.x + 11.0 + 34.0;
+    let link_y = moved_tip_rect.y + 11.0 + 9.0;
+    ctx.input_mut().set_mouse_pos(link_x, link_y);
+    let mut hov_res = RichTextResponse::default();
+    ctx.run(500.0, 320.0, 0.05, |ui| {
+        ui.panel("p", Rect::new(40.0, 60.0, 260.0, 180.0), None, |ui| {
+            if ui.button("Covered Button Above").clicked {
+                covered_btn_clicks += 1;
+            }
+            ui.add_space(16.0);
+            let r = ui.button("Trigger");
+            hov_res = ui.rich_tooltip_with(&r, tip.segments(), opts);
+        });
+    });
+    assert_eq!(
+        hov_res.hovered_link.as_ref().map(|(t, _)| t.as_str()),
+        Some("codex:building:purifier")
+    );
+    assert_eq!(ctx.cursor_icon(), CursorIcon::Pointer);
+
+    // Press and release on the hyperlink -> must trigger clicked_link and NOT click covered button!
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(500.0, 320.0, 0.05, |ui| {
+        ui.panel("p", Rect::new(40.0, 60.0, 260.0, 180.0), None, |ui| {
+            if ui.button("Covered Button Above").clicked {
+                covered_btn_clicks += 1;
+            }
+            ui.add_space(16.0);
+            let r = ui.button("Trigger");
+            let _ = ui.rich_tooltip_with(&r, tip.segments(), opts);
+        });
+    });
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    let mut click_res = RichTextResponse::default();
+    ctx.run(500.0, 320.0, 0.05, |ui| {
+        ui.panel("p", Rect::new(40.0, 60.0, 260.0, 180.0), None, |ui| {
+            if ui.button("Covered Button Above").clicked {
+                covered_btn_clicks += 1;
+            }
+            ui.add_space(16.0);
+            let r = ui.button("Trigger");
+            click_res = ui.rich_tooltip_with(&r, tip.segments(), opts);
+        });
+    });
+    assert_eq!(
+        click_res.clicked_link.as_deref(),
+        Some("codex:building:purifier")
+    );
+    assert_eq!(
+        covered_btn_clicks, 0,
+        "locked tooltip must block clicks from passing through to underlying widgets"
+    );
+
+    // Move pointer far away: stays alive during unlock_grace, dismisses once grace expires
+    ctx.input_mut().set_mouse_pos(460.0, 290.0);
+    let mut grace_res = RichTextResponse::default();
+    ctx.run(500.0, 320.0, 0.08, |ui| {
+        ui.panel("p", Rect::new(40.0, 60.0, 260.0, 180.0), None, |ui| {
+            let _ = ui.button("Covered Button Above");
+            ui.add_space(16.0);
+            let r = ui.button("Trigger");
+            grace_res = ui.rich_tooltip_with(&r, tip.segments(), opts);
+        });
+    });
+    assert!(
+        grace_res.response.rect.width > 0.0,
+        "tooltip should remain visible within unlock_grace"
+    );
+
+    let mut dismissed_res = RichTextResponse::default();
+    for _ in 0..3 {
+        ctx.run(500.0, 320.0, 0.10, |ui| {
+            ui.panel("p", Rect::new(40.0, 60.0, 260.0, 180.0), None, |ui| {
+                let _ = ui.button("Covered Button Above");
+                ui.add_space(16.0);
+                let r = ui.button("Trigger");
+                dismissed_res = ui.rich_tooltip_with(&r, tip.segments(), opts);
+            });
+        });
+    }
+    assert_eq!(dismissed_res.response.rect.width, 0.0);
+}
+
+#[test]
+fn test_begin_tooltip_middle_click_lock_and_escape_dismiss() {
+    let mut ctx = Context::new();
+    let tid = WidgetId::new("custom_tip");
+    let anchor = Rect::new(100.0, 200.0, 80.0, 24.0);
+    let opts = TooltipOptions {
+        placement: TooltipAnchor::DockX(356),
+        lock_delay: 1.0,
+        unlock_grace: 0.25,
+        middle_click_lock: true,
+        ..TooltipOptions::default()
+    };
+
+    // Hover + middle click locks immediately on first frame
+    ctx.input_mut().set_mouse_pos(120.0, 210.0);
+    ctx.input_mut().mouse_down(MouseButton::Middle);
+    let mut st = TooltipState::default();
+    ctx.run(800.0, 500.0, 0.016, |ui| {
+        st = ui.begin_tooltip(tid, anchor, true, Vec2::new(240.0, 90.0), opts);
+    });
+    assert!(st.visible);
+    assert!(st.locked);
+    assert!((st.lock_progress - 1.0).abs() < 1e-4);
+    assert!((st.rect.x - 356.0).abs() < 1.0);
+
+    // Move pointer into docked tooltip: remains locked
+    ctx.input_mut().mouse_up(MouseButton::Middle);
+    ctx.input_mut()
+        .set_mouse_pos(st.rect.center().x, st.rect.center().y);
+    ctx.run(800.0, 500.0, 0.05, |ui| {
+        st = ui.begin_tooltip(tid, anchor, false, Vec2::new(240.0, 90.0), opts);
+    });
+    assert!(st.visible);
+    assert!(st.locked);
+
+    // Press Escape -> immediately dismisses locked tooltip
+    ctx.input_mut().press_key(Key::Escape);
+    ctx.run(800.0, 500.0, 0.05, |ui| {
+        st = ui.begin_tooltip(tid, anchor, false, Vec2::new(240.0, 90.0), opts);
+    });
+    assert!(!st.visible);
+    assert!(!st.locked);
+}
+
+#[test]
+fn test_tooltip_locking_can_be_disabled_globally_or_per_widget() {
+    let mut ctx = Context::new();
+    ctx.set_tooltip_locking(false);
+    assert!(!ctx.tooltip_options().lockable);
+
+    let tid = WidgetId::new("non_lockable_tip");
+    let anchor = Rect::new(100.0, 200.0, 80.0, 24.0);
+    let mut st = TooltipState::default();
+
+    // Hover for > 1.0s and even middle-click: must stay anchored visible but never lock
+    ctx.input_mut().set_mouse_pos(120.0, 210.0);
+    ctx.input_mut().mouse_down(MouseButton::Middle);
+    for _ in 0..12 {
+        ctx.run(640.0, 400.0, 0.10, |ui| {
+            let opts = ui.tooltip_options();
+            st = ui.begin_tooltip(tid, anchor, true, Vec2::new(200.0, 60.0), opts);
+        });
+        ctx.input_mut().mouse_up(MouseButton::Middle);
+    }
+    assert!(st.visible);
+    assert!(!st.locked);
+    assert_eq!(st.lock_progress, 0.0);
+
+    // Leaving the trigger dismisses immediately without grace delay
+    ctx.input_mut().set_mouse_pos(400.0, 300.0);
+    ctx.run(640.0, 400.0, 0.016, |ui| {
+        let opts = ui.tooltip_options();
+        st = ui.begin_tooltip(tid, anchor, false, Vec2::new(200.0, 60.0), opts);
+    });
+    assert!(!st.visible);
+}

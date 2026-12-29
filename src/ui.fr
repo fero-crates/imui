@@ -23,6 +23,7 @@ use crate::{
     memory::Memory,
     painter::StylePainter,
     theme::{Easing, Theme, WidgetState},
+    tooltip::TooltipOptions,
 };
 
 /// Active painter's-order destination layer for deferred [`DrawOp`] recording.
@@ -34,6 +35,9 @@ pub(crate) enum DrawTarget {
     Window(usize),
     /// Modal dialog layer painted above all floating windows.
     Modal,
+    /// Topmost tooltip layer painted above all panels, floating windows, and modals (below
+    /// post-frame overlays such as custom software cursors).
+    Tooltip,
 }
 
 /// Per-frame immediate-mode UI builder passed into [`crate::Context::run`].
@@ -47,6 +51,7 @@ pub struct Ui<'a> {
     pub(crate) draw_list: &'a mut Vec<DrawOp>,
     pub(crate) window_layers: &'a mut Vec<(WidgetId, Vec<DrawOp>)>,
     pub(crate) modal_layer: &'a mut Vec<DrawOp>,
+    pub(crate) tooltip_layer: &'a mut Vec<DrawOp>,
     pub(crate) overlay_list: &'a mut Vec<OverlayOp>,
     pub(crate) draw_target: DrawTarget,
     pub(crate) clips: &'a mut Vec<ClipEntry>,
@@ -63,6 +68,8 @@ pub struct Ui<'a> {
     pub(crate) popup_block_rect: Option<Rect>,
     pub(crate) current_window_id: Option<WidgetId>,
     pub(crate) in_modal: bool,
+    pub(crate) in_tooltip: bool,
+    pub(crate) tooltip_options: TooltipOptions,
     pub(crate) tab_navigated: bool,
     pub(crate) focused_child_rect: Option<Rect>,
 }
@@ -146,6 +153,18 @@ impl<'a> Ui<'a> {
                     );
                 }
             }
+            DrawTarget::Tooltip => {
+                if !self.tooltip_layer.is_empty() {
+                    paint_draw_list(
+                        self.canvas,
+                        self.painter,
+                        self.tooltip_layer,
+                        self.abs_rects,
+                        &clip_rects,
+                        |s, sz, fid| measurer_ref.width(s, sz, fid),
+                    );
+                }
+            }
         }
         clip_rects
     }
@@ -197,10 +216,24 @@ impl<'a> Ui<'a> {
                 |s, sz, fid| measurer_ref.width(s, sz, fid),
             );
         }
+
+        if !self.tooltip_layer.is_empty() {
+            paint_draw_list(
+                self.canvas,
+                self.painter,
+                self.tooltip_layer,
+                self.abs_rects,
+                &clip_rects,
+                |s, sz, fid| measurer_ref.width(s, sz, fid),
+            );
+        }
     }
 
     pub(crate) fn has_pending_draws(&self) -> bool {
-        if !self.draw_list.is_empty() || !self.modal_layer.is_empty() {
+        if !self.draw_list.is_empty()
+            || !self.modal_layer.is_empty()
+            || !self.tooltip_layer.is_empty()
+        {
             return true;
         }
         self.window_layers.iter().any(|(_, ops)| !ops.is_empty())
@@ -265,6 +298,7 @@ impl<'a> Ui<'a> {
                 }
             }
             DrawTarget::Modal => self.modal_layer.push(op),
+            DrawTarget::Tooltip => self.tooltip_layer.push(op),
         }
     }
 
@@ -457,6 +491,13 @@ impl<'a> Ui<'a> {
     #[inline]
     pub fn theme(&self) -> &Theme {
         &self.theme_stack[self.theme_stack.len() - 1]
+    }
+
+    /// Returns the [`crate::Context`]'s default [`TooltipOptions`], suitable as a base for
+    /// per-widget overrides with [`Ui::rich_tooltip_with`] or [`Ui::begin_tooltip`].
+    #[inline]
+    pub fn tooltip_options(&self) -> TooltipOptions {
+        self.tooltip_options
     }
 
     /// Returns a cheap `Rc` handle to the active [`Theme`] (avoids cloning 400B per widget).
@@ -674,6 +715,33 @@ impl<'a> Ui<'a> {
         self.memory.state_mut(key, init)
     }
 
+    /// Registers `rect` as an active top-layer popup rectangle that blocks underlying panels and
+    /// widgets from receiving hover/click events on the next frame and marks `wants_pointer()`
+    /// while hovered.
+    pub fn register_popup_rect(&mut self, rect: Rect) {
+        self.memory.popup_rect = Some(rect);
+        if rect.contains(self.input.mouse_pos) {
+            self.memory.pointer_over_ui = true;
+        }
+    }
+
+    /// Runs `f` with drawing directed to the topmost tooltip layer (above all panels, floating
+    /// windows, and modals, and below post-frame overlays) with popup/modal input blocking
+    /// bypassed so interactive widgets inside locked tooltips remain clickable.
+    pub fn in_tooltip_layer<F, R>(&mut self, f: F) -> R
+    where
+        F: FnOnce(&mut Ui<'a>) -> R,
+    {
+        let prev_target = self.draw_target;
+        let prev_in_tip = self.in_tooltip;
+        self.draw_target = DrawTarget::Tooltip;
+        self.in_tooltip = true;
+        let out = f(&mut *self);
+        self.draw_target = prev_target;
+        self.in_tooltip = prev_in_tip;
+        out
+    }
+
     /// Schedules a custom top-layer overlay callback drawn above all panels, floating windows,
     /// and modals at the end of the frame (ideal for toasts, notifications, and custom popovers).
     pub fn overlay<F>(&mut self, draw: F)
@@ -769,6 +837,9 @@ impl<'a> Ui<'a> {
     }
 
     pub(crate) fn is_blocked_at(&self, pt: Vec2) -> bool {
+        if self.in_tooltip {
+            return false;
+        }
         if self.memory.prev_modal_active && !self.in_modal {
             return true;
         }

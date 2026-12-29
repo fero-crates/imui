@@ -18,6 +18,7 @@ use crate::{
     memory::Memory,
     painter::{DefaultPainter, StylePainter},
     theme::Theme,
+    tooltip::TooltipOptions,
     ui::{DrawTarget, Ui},
 };
 
@@ -161,11 +162,13 @@ pub struct Context {
     draw_list: Vec<DrawOp>,
     window_layers: Vec<(WidgetId, Vec<DrawOp>)>,
     modal_layer: Vec<DrawOp>,
+    tooltip_layer: Vec<DrawOp>,
     overlay_list: Vec<OverlayOp>,
     clips: Vec<ClipEntry>,
     abs_rects: Vec<Rect>,
     cursor: CursorIcon,
     keyboard_navigation: bool,
+    tooltip_options: TooltipOptions,
 }
 
 impl Default for Context {
@@ -192,11 +195,13 @@ impl Context {
             draw_list: Vec::with_capacity(256),
             window_layers: Vec::with_capacity(8),
             modal_layer: Vec::with_capacity(32),
+            tooltip_layer: Vec::with_capacity(16),
             overlay_list: Vec::with_capacity(16),
             clips: Vec::with_capacity(64),
             abs_rects: Vec::with_capacity(256),
             cursor: CursorIcon::Default,
             keyboard_navigation: true,
+            tooltip_options: TooltipOptions::default(),
         }
     }
 
@@ -295,6 +300,33 @@ impl Context {
     #[inline]
     pub fn keyboard_navigation(&self) -> bool {
         self.keyboard_navigation
+    }
+
+    /// Returns the default [`TooltipOptions`] used by [`Ui::rich_tooltip`] and exposed via
+    /// [`Ui::tooltip_options`].
+    #[inline]
+    pub fn tooltip_options(&self) -> TooltipOptions {
+        self.tooltip_options
+    }
+
+    /// Replaces the default [`TooltipOptions`] used by tooltips across this [`Context`].
+    pub fn set_tooltip_options(&mut self, options: TooltipOptions) {
+        self.tooltip_options = options;
+        if !options.lockable {
+            self.memory.tooltip.clear();
+        }
+    }
+
+    /// Globally enables or disables Total-War-style hover-to-lock tooltips across this
+    /// [`Context`] (default `true`).
+    ///
+    /// When disabled, tooltips still anchor steadily beside their trigger widgets without
+    /// charging a lock bar or pinning when the pointer leaves.
+    pub fn set_tooltip_locking(&mut self, enabled: bool) {
+        self.tooltip_options.lockable = enabled;
+        if !enabled {
+            self.memory.tooltip.clear();
+        }
     }
 
     /// Returns the exact solved screen-space [`Rect`] of `id` from the most recently completed
@@ -430,6 +462,7 @@ impl Context {
         self.draw_list.clear();
         self.window_layers.clear();
         self.modal_layer.clear();
+        self.tooltip_layer.clear();
         self.overlay_list.clear();
         self.clips.clear();
         self.abs_rects.clear();
@@ -485,6 +518,7 @@ impl Context {
                 draw_list: &mut self.draw_list,
                 window_layers: &mut self.window_layers,
                 modal_layer: &mut self.modal_layer,
+                tooltip_layer: &mut self.tooltip_layer,
                 overlay_list: &mut self.overlay_list,
                 draw_target: DrawTarget::Base,
                 clips: &mut self.clips,
@@ -507,6 +541,8 @@ impl Context {
                 popup_block_rect: prev_popup_rect,
                 current_window_id: None,
                 in_modal: false,
+                in_tooltip: false,
+                tooltip_options: self.tooltip_options,
                 tab_navigated,
                 focused_child_rect: None,
             };

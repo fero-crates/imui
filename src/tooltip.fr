@@ -1,0 +1,516 @@
+//! Anchored, Total-War-style lockable tooltips with charge progress and interactive rich text
+//! hyperlinks.
+//!
+//! Unlike naive cursor-following tooltips that jump on every pointer micro-movement and vanish
+//! the instant the user tries to click a hyperlink inside them, tooltips here anchor steadily to
+//! their trigger widget's [`Rect`], charge a lock progress bar while hovered (or lock immediately
+//! on middle-click), and once locked remain pinned so the pointer can enter the tooltip to hover
+//! or click inline hyperlinks without clicking through to underlying widgets.
+
+use canvas::{Paint, Rect};
+use math::Vec2;
+
+use crate::{
+    context::Response,
+    id::WidgetId,
+    input::{CursorIcon, Key},
+    rich::{RichPaintStyle, RichSegment, RichTextResponse, layout_rich_text},
+    ui::Ui,
+};
+
+/// Preferred placement of an anchored tooltip relative to its trigger rectangle.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum TooltipAnchor {
+    /// Prefer above the trigger rectangle, flipping below when near the top viewport edge.
+    #[default]
+    Above,
+    /// Prefer below the trigger rectangle, flipping above when near the bottom viewport edge.
+    Below,
+    /// Prefer to the right of the trigger rectangle, flipping left near the right viewport edge.
+    Right,
+    /// Prefer to the left of the trigger rectangle, flipping right near the left viewport edge.
+    Left,
+    /// Dock horizontally at an explicit logical screen X coordinate (e.g. beside a side inspector
+    /// panel), vertically centered on the trigger rectangle; falls back to
+    /// [`TooltipAnchor::Above`] if the viewport is too narrow.
+    DockX(i32),
+}
+
+/// Configuration for anchored placement and optional hover-to-lock behavior on
+/// [`Ui::rich_tooltip`], [`Ui::rich_tooltip_with`], and [`Ui::begin_tooltip`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TooltipOptions {
+    /// Preferred anchor placement relative to the trigger rectangle.
+    pub placement: TooltipAnchor,
+    /// Gap in logical pixels between the trigger rectangle and the tooltip box (default `8.0`).
+    pub gap: f32,
+    /// Maximum tooltip width in logical pixels (default `320.0`).
+    pub max_width: f32,
+    /// Enables Total-War-style hover-to-lock charging and interactive pinning (default `true`).
+    /// When `false`, the tooltip stays steadily anchored beside its trigger without charging a
+    /// lock bar or pinning when the pointer leaves.
+    pub lockable: bool,
+    /// Seconds of continuous hover required to lock the tooltip in place when
+    /// [`TooltipOptions::lockable`] is `true` (default `0.65`).
+    pub lock_delay: f32,
+    /// Grace duration in seconds after the pointer leaves both the trigger and locked tooltip
+    /// before dismissing (allows smooth diagonal movement from trigger into tooltip). Default:
+    /// `0.25`.
+    pub unlock_grace: f32,
+    /// Allow pressing the middle mouse button while hovering to lock immediately when
+    /// [`TooltipOptions::lockable`] is `true` (default `true`).
+    pub middle_click_lock: bool,
+}
+
+impl Default for TooltipOptions {
+    fn default() -> TooltipOptions {
+        TooltipOptions {
+            placement: TooltipAnchor::Above,
+            gap: 8.0,
+            max_width: 320.0,
+            lockable: true,
+            lock_delay: 0.65,
+            unlock_grace: 0.25,
+            middle_click_lock: true,
+        }
+    }
+}
+
+impl TooltipOptions {
+    /// Creates an anchored tooltip configuration with hover-to-lock disabled (`lockable: false`).
+    #[inline]
+    pub fn simple() -> TooltipOptions {
+        TooltipOptions {
+            lockable: false,
+            ..TooltipOptions::default()
+        }
+    }
+
+    /// Sets the preferred [`TooltipAnchor`] placement.
+    #[inline]
+    pub fn with_placement(mut self, placement: TooltipAnchor) -> TooltipOptions {
+        self.placement = placement;
+        self
+    }
+
+    /// Sets the maximum tooltip width in logical pixels.
+    #[inline]
+    pub fn with_max_width(mut self, max_width: f32) -> TooltipOptions {
+        self.max_width = max_width;
+        self
+    }
+
+    /// Enables or disables Total-War-style hover-to-lock behavior.
+    #[inline]
+    pub fn with_lockable(mut self, lockable: bool) -> TooltipOptions {
+        self.lockable = lockable;
+        self
+    }
+
+    /// Sets the hover duration in seconds required before locking.
+    #[inline]
+    pub fn with_lock_delay(mut self, seconds: f32) -> TooltipOptions {
+        self.lock_delay = seconds;
+        self
+    }
+}
+
+/// Live visibility, lock progress, and anchored screen rectangle of a managed tooltip.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TooltipState {
+    /// `true` if the tooltip should be rendered this frame.
+    pub visible: bool,
+    /// Normalized lock-charge progress in `0.0..=1.0` (`1.0` once [`TooltipState::locked`] is
+    /// `true`).
+    pub lock_progress: f32,
+    /// `true` once locked in place so the pointer may enter the tooltip to interact with
+    /// hyperlinks or embedded controls.
+    pub locked: bool,
+    /// Fixed screen-space bounding rectangle computed from the trigger anchor and tooltip size.
+    pub rect: Rect,
+}
+
+impl Default for TooltipState {
+    fn default() -> TooltipState {
+        TooltipState {
+            visible: false,
+            lock_progress: 0.0,
+            locked: false,
+            rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+        }
+    }
+}
+
+/// Computes a viewport-clamped, pixel-aligned screen rectangle anchored steadily beside `anchor`.
+pub(crate) fn compute_tooltip_rect(
+    anchor: Rect,
+    size: Vec2,
+    options: TooltipOptions,
+    viewport: Vec2,
+) -> Rect {
+    let margin = 10.0f32;
+    let gap = options.gap.max(0.0);
+    let tw = size.x.min((viewport.x - margin * 2.0).max(24.0)).round();
+    let th = size.y.min((viewport.y - margin * 2.0).max(16.0)).round();
+    let max_x = (viewport.x - tw - margin).max(margin);
+    let max_y = (viewport.y - th - margin).max(margin);
+
+    let (x, y) = match options.placement {
+        TooltipAnchor::DockX(dx) if (dx as f32) + tw <= viewport.x - margin => {
+            let ty = (anchor.center().y - th * 0.5).clamp(margin, max_y);
+            ((dx as f32).clamp(margin, max_x), ty)
+        }
+        TooltipAnchor::Above | TooltipAnchor::DockX(_) => {
+            let tx = anchor.x.clamp(margin, max_x);
+            let above_y = anchor.y - th - gap;
+            let ty = if above_y >= margin {
+                above_y
+            } else {
+                (anchor.bottom() + gap).clamp(margin, max_y)
+            };
+            (tx, ty)
+        }
+        TooltipAnchor::Below => {
+            let tx = anchor.x.clamp(margin, max_x);
+            let below_y = anchor.bottom() + gap;
+            let ty = if below_y + th <= viewport.y - margin {
+                below_y
+            } else {
+                (anchor.y - th - gap).clamp(margin, max_y)
+            };
+            (tx, ty)
+        }
+        TooltipAnchor::Right => {
+            let right_x = anchor.right() + gap;
+            let tx = if right_x + tw <= viewport.x - margin {
+                right_x
+            } else {
+                (anchor.x - tw - gap).clamp(margin, max_x)
+            };
+            let ty = anchor.y.clamp(margin, max_y);
+            (tx, ty)
+        }
+        TooltipAnchor::Left => {
+            let left_x = anchor.x - tw - gap;
+            let tx = if left_x >= margin {
+                left_x
+            } else {
+                (anchor.right() + gap).clamp(margin, max_x)
+            };
+            let ty = anchor.y.clamp(margin, max_y);
+            (tx, ty)
+        }
+    };
+
+    Rect::new(x.round(), y.round(), tw, th)
+}
+
+impl<'a> Ui<'a> {
+    /// Immediately dismisses any currently active or locked tooltip.
+    pub fn dismiss_tooltip(&mut self) {
+        self.memory.tooltip.clear();
+    }
+
+    /// Drives the anchored hover-to-lock state machine for a custom tooltip identified by `id`.
+    ///
+    /// - Anchors steadily beside `anchor` without following pointer micro-movements.
+    /// - Charges [`TooltipState::lock_progress`] from `0.0` to `1.0` over `options.lock_delay`
+    ///   seconds (or locks immediately on middle-click when `options.middle_click_lock` is set).
+    /// - Once locked, automatically registers [`TooltipState::rect`] via
+    ///   [`Ui::register_popup_rect`] so clicking hyperlinks or controls inside the tooltip does not
+    ///   click through to underlying panels.
+    /// - Dismisses automatically on `Escape`, clicks outside the locked tooltip, or after the
+    ///   pointer leaves both `anchor` and the tooltip for longer than `options.unlock_grace`.
+    pub fn begin_tooltip(
+        &mut self,
+        id: WidgetId,
+        anchor: Rect,
+        trigger_hovered: bool,
+        size: Vec2,
+        options: TooltipOptions,
+    ) -> TooltipState {
+        let dt = self.memory.frame_dt;
+        let mpos = self.input.mouse_pos;
+        let esc = self.input.key_pressed(Key::Escape);
+        let left_pressed = self.input.left_pressed;
+        let right_pressed = self.input.right_pressed;
+        let middle_pressed = self.input.middle_pressed;
+
+        let is_same = self.memory.tooltip.active_id == Some(id);
+        let other_locked = self.memory.tooltip.locked && !is_same;
+        if other_locked {
+            return TooltipState::default();
+        }
+
+        let can_lock = options.lockable && options.lock_delay > 0.0;
+        let mut visible = false;
+        if trigger_hovered {
+            if !is_same {
+                self.memory.tooltip.active_id = Some(id);
+                self.memory.tooltip.anchor = anchor;
+                self.memory.tooltip.rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+                self.memory.tooltip.lock_t = 0.0;
+                self.memory.tooltip.locked = false;
+                self.memory.tooltip.grace_t = 0.0;
+            } else {
+                self.memory.tooltip.anchor = anchor;
+                self.memory.tooltip.grace_t = 0.0;
+                if !can_lock {
+                    self.memory.tooltip.lock_t = 0.0;
+                    self.memory.tooltip.locked = false;
+                } else if !self.memory.tooltip.locked {
+                    self.memory.tooltip.lock_t =
+                        (self.memory.tooltip.lock_t + dt).min(options.lock_delay);
+                    if self.memory.tooltip.lock_t >= options.lock_delay {
+                        self.memory.tooltip.locked = true;
+                    }
+                }
+            }
+            if !self.memory.tooltip.locked
+                && can_lock
+                && options.middle_click_lock
+                && middle_pressed
+            {
+                self.memory.tooltip.lock_t = options.lock_delay;
+                self.memory.tooltip.locked = true;
+            }
+            visible = true;
+        } else if is_same && self.memory.tooltip.locked && can_lock {
+            let prev_rect = self.memory.tooltip.rect;
+            let in_tip = prev_rect.width > 0.0 && prev_rect.contains(mpos);
+            let in_anchor = self.memory.tooltip.anchor.contains(mpos);
+            let dismiss_click = (left_pressed || right_pressed) && !in_tip;
+            if esc || dismiss_click {
+                self.memory.tooltip.clear();
+            } else if in_tip || in_anchor {
+                self.memory.tooltip.grace_t = 0.0;
+                visible = true;
+            } else {
+                self.memory.tooltip.grace_t += dt;
+                if self.memory.tooltip.grace_t <= options.unlock_grace.max(0.0) {
+                    visible = true;
+                } else {
+                    self.memory.tooltip.clear();
+                }
+            }
+        } else if is_same {
+            self.memory.tooltip.clear();
+        }
+
+        if !visible {
+            return TooltipState::default();
+        }
+
+        self.memory.tooltip.seen_this_frame = true;
+        let rect = compute_tooltip_rect(self.memory.tooltip.anchor, size, options, self.viewport);
+        self.memory.tooltip.rect = rect;
+
+        let locked = can_lock && self.memory.tooltip.locked;
+        let lock_progress = if !can_lock {
+            0.0
+        } else if locked {
+            1.0
+        } else {
+            (self.memory.tooltip.lock_t / options.lock_delay).clamp(0.0, 1.0)
+        };
+
+        if locked {
+            self.register_popup_rect(rect);
+        }
+
+        TooltipState {
+            visible: true,
+            lock_progress,
+            locked,
+            rect,
+        }
+    }
+
+    /// Displays an anchored rich text tooltip beside `resp.rect` using the [`crate::Context`]'s
+    /// default [`TooltipOptions`] (see [`crate::Context::set_tooltip_locking`] and
+    /// [`crate::Context::set_tooltip_options`]).
+    ///
+    /// # Examples
+    /// ```fero
+    /// use imui::prelude::*;
+    ///
+    /// let mut ctx = Context::new();
+    /// let tip = RichText::new()
+    ///     .text("Output: ")
+    ///     .colored("92 kW", Color::hex(0xF59E0B))
+    ///     .text(" · See ")
+    ///     .link("Turbine", "codex:building:steam_turbine");
+    ///
+    /// ctx.run(640.0, 400.0, 1.0 / 60.0, |ui| {
+    ///     ui.panel("p", Rect::new(20.0, 120.0, 260.0, 120.0), None, |ui| {
+    ///         let r = ui.button("Steam Turbine");
+    ///         let tip_res = ui.rich_tooltip(&r, tip.segments());
+    ///         if let Some(target) = tip_res.clicked_link {
+    ///             let _ = target;
+    ///         }
+    ///     });
+    /// });
+    /// ```
+    pub fn rich_tooltip(&mut self, resp: &Response, segments: &[RichSegment]) -> RichTextResponse {
+        let opts = self.tooltip_options;
+        self.rich_tooltip_with(resp, segments, opts)
+    }
+
+    /// Displays an anchored, optionally lockable rich text tooltip beside `resp.rect` using
+    /// explicit per-widget [`TooltipOptions`].
+    pub fn rich_tooltip_with(
+        &mut self,
+        resp: &Response,
+        segments: &[RichSegment],
+        options: TooltipOptions,
+    ) -> RichTextResponse {
+        if segments.is_empty() {
+            return RichTextResponse::default();
+        }
+        let tip_id = resp.id.child("__rich_tip");
+        let theme = self.theme_rc();
+        let sz = (theme.metrics.font_size - 0.5).max(10.0);
+        let font_id = theme.metrics.font_id;
+        let line_h = (sz * 1.42).max(17.0);
+        let pad_x = 11.0f32;
+        let show_bar = options.lockable && options.lock_delay > 0.0;
+        let pad_top = if show_bar { 11.0 } else { 8.0 };
+        let pad_bot = 8.0f32;
+        let max_inner_w = (options.max_width - pad_x * 2.0).max(48.0);
+
+        let laid = layout_rich_text(segments, max_inner_w, sz, line_h, |s, ssz| {
+            self.measurer.width(s, ssz, font_id)
+        });
+        let tw = (laid.width + pad_x * 2.0).clamp(64.0, options.max_width.max(64.0));
+        let th = laid.height.max(line_h) + pad_top + pad_bot;
+
+        let state = self.begin_tooltip(tip_id, resp.rect, resp.hovered, Vec2::new(tw, th), options);
+        if !state.visible {
+            return RichTextResponse::default();
+        }
+
+        let rect = state.rect;
+        let content_origin = Vec2::new(rect.x + pad_x, rect.y + pad_top);
+        let mpos = self.input.mouse_pos;
+        let inside_tip = rect.contains(mpos);
+
+        let mut hovered_link: Option<(String, Rect)> = None;
+        let mut clicked_link: Option<String> = None;
+        let mut right_clicked_link: Option<String> = None;
+        let mut active_link: Option<String> = None;
+
+        if state.locked && inside_tip {
+            if let Some((target, link_rect)) = laid.hit_link(content_origin, mpos) {
+                let link_wid = tip_id.child("link").child(target);
+                let can_hover =
+                    self.memory.active.is_none() || self.memory.active == Some(link_wid);
+                if can_hover {
+                    let target_s = target.to_string();
+                    self.memory.hot = Some(link_wid);
+                    self.memory.pointer_over_ui = true;
+                    *self.cursor = CursorIcon::Pointer;
+                    hovered_link = Some((target_s.clone(), link_rect));
+                    if self.input.left_pressed {
+                        self.memory.active = Some(link_wid);
+                    }
+                    if self.memory.active == Some(link_wid) {
+                        active_link = Some(target_s.clone());
+                        if self.input.left_released {
+                            clicked_link = Some(target_s.clone());
+                        }
+                    }
+                    if self.input.right_released {
+                        right_clicked_link = Some(target_s);
+                    }
+                }
+            }
+        }
+
+        if state.locked && active_link.is_none() && self.memory.active.is_some() {
+            for seg in segments {
+                if let Some(target) = seg.link_target() {
+                    if self.memory.active == Some(tip_id.child("link").child(target)) {
+                        active_link = Some(target.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+
+        let is_active = active_link.is_some();
+        let hov_target = hovered_link.as_ref().map(|(t, _)| t.clone());
+        let act_target = active_link;
+        let lock_progress = state.lock_progress;
+        let locked = state.locked;
+
+        self.in_tooltip_layer(|ui| {
+            ui.paint_deferred_with_clip(0, move |ctx| {
+                let p = &theme.palette;
+                let r = rect;
+                let rad = theme.metrics.corner_radius.min(6.0);
+                if theme.metrics.shadow_blur > 0.0 {
+                    ctx.canvas
+                        .draw_shadow(r, rad, theme.metrics.shadow_blur * 0.65, p.shadow);
+                }
+                ctx.canvas
+                    .fill_round_rect(r, rad, Paint::Solid(p.bg_window));
+                let bd_col = if locked { p.accent } else { p.border };
+                ctx.canvas.stroke_round_rect(
+                    r,
+                    rad,
+                    Paint::Solid(bd_col),
+                    theme.metrics.border_width,
+                );
+
+                // Top lock-charge progress bar
+                if show_bar {
+                    let bar_w = (r.width - 2.0).max(0.0);
+                    let bar_r = Rect::new(r.x + 1.0, r.y + 1.0, bar_w, 2.0);
+                    ctx.canvas
+                        .fill_rect(bar_r, Paint::Solid(p.border.with_alpha(0.35)));
+                    let fill_w = (bar_w * lock_progress).round();
+                    if fill_w > 0.0 {
+                        let fill_col = if locked {
+                            p.accent_hover
+                        } else {
+                            p.accent.with_alpha(0.88)
+                        };
+                        ctx.canvas.fill_rect(
+                            Rect::new(bar_r.x, bar_r.y, fill_w, 2.0),
+                            Paint::Solid(fill_col),
+                        );
+                    }
+                }
+
+                laid.paint(
+                    ctx.canvas,
+                    content_origin,
+                    RichPaintStyle {
+                        default_color: p.text,
+                        link_color: p.accent,
+                        link_hover_color: p.accent_hover,
+                        link_active_color: p.accent_active,
+                        font_id,
+                        hovered_link: hov_target.as_deref(),
+                        active_link: act_target.as_deref(),
+                    },
+                );
+            });
+        });
+
+        RichTextResponse {
+            response: Response {
+                id: tip_id,
+                rect,
+                hovered: inside_tip,
+                active: is_active,
+                clicked: clicked_link.is_some(),
+                right_clicked: right_clicked_link.is_some(),
+                ..Response::default()
+            },
+            clicked_link,
+            right_clicked_link,
+            hovered_link,
+        }
+    }
+}
