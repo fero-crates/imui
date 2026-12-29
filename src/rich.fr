@@ -1,0 +1,903 @@
+//! Inline rich text layout, multi-color styling, inline icons, and interactive hyperlinks.
+//!
+//! [`RichSegment`] represents a single inline element (styled text or an uploaded
+//! `canvas::ImageId` icon) with an optional hyperlink target. [`RichText`] provides an ergonomic
+//! builder, while [`layout_rich_text`] and [`RichTextLayout`] expose the underlying line-wrapping,
+//! hit-testing, and painting primitives so both built-in widgets ([`crate::Ui::rich_label`],
+//! [`crate::Ui::rich_label_wrapped`]) and custom canvas overlays (such as game tooltips) can share
+//! exact font-measured rich text rendering.
+
+use canvas::{Canvas, Color, ImageId, Paint, Rect, TextAlign, TextBaseline};
+use math::Vec2;
+
+use crate::context::Response;
+
+/// A single inline element inside a rich text run — either styled text or an inline image/icon.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RichSegment {
+    /// Styled inline text segment with optional color, size, italic slant, underline, and
+    /// hyperlink target.
+    Text {
+        /// UTF-8 text content. Explicit `'\n'` characters force a line break.
+        text: String,
+        /// Optional foreground color override (`None` uses the default body or link color).
+        color: Option<Color>,
+        /// Optional font size override in logical pixels (`None` uses the base font size).
+        size: Option<f32>,
+        /// Whether to render this segment with italic slant.
+        italic: bool,
+        /// Whether to always render a 1px underline beneath this segment (hyperlinks also draw
+        /// a subtle underline at rest and a crisp highlight underline when hovered).
+        underline: bool,
+        /// Optional opaque hyperlink target identifier (e.g. `"codex:building:purifier"`).
+        link: Option<String>,
+    },
+    /// Inline image/icon drawn vertically centered on the current line.
+    Icon {
+        /// Uploaded `canvas::ImageId` handle.
+        image: ImageId,
+        /// Square logical pixel size (`<= 0.0` falls back to the base font size).
+        size: f32,
+        /// Multiplicative sprite tint (`Color::WHITE` preserves original colors).
+        tint: Color,
+        /// Optional opaque hyperlink target identifier making the icon interactive.
+        link: Option<String>,
+    },
+}
+
+impl RichSegment {
+    /// Creates a plain text segment using the active theme's body text color.
+    #[inline]
+    pub fn text(text: impl Into<String>) -> RichSegment {
+        RichSegment::Text {
+            text: text.into(),
+            color: None,
+            size: None,
+            italic: false,
+            underline: false,
+            link: None,
+        }
+    }
+
+    /// Creates a text segment rendered in an explicit `color`.
+    #[inline]
+    pub fn colored(text: impl Into<String>, color: Color) -> RichSegment {
+        RichSegment::Text {
+            text: text.into(),
+            color: Some(color),
+            size: None,
+            italic: false,
+            underline: false,
+            link: None,
+        }
+    }
+
+    /// Creates an italic text segment.
+    #[inline]
+    pub fn italic(text: impl Into<String>) -> RichSegment {
+        RichSegment::Text {
+            text: text.into(),
+            color: None,
+            size: None,
+            italic: true,
+            underline: false,
+            link: None,
+        }
+    }
+
+    /// Creates an interactive hyperlink text segment targeting `target` using the theme's accent
+    /// color.
+    #[inline]
+    pub fn link(text: impl Into<String>, target: impl Into<String>) -> RichSegment {
+        RichSegment::Text {
+            text: text.into(),
+            color: None,
+            size: None,
+            italic: false,
+            underline: false,
+            link: Some(target.into()),
+        }
+    }
+
+    /// Creates an interactive hyperlink text segment targeting `target` with an explicit `color`.
+    #[inline]
+    pub fn link_colored(
+        text: impl Into<String>,
+        target: impl Into<String>,
+        color: Color,
+    ) -> RichSegment {
+        RichSegment::Text {
+            text: text.into(),
+            color: Some(color),
+            size: None,
+            italic: false,
+            underline: false,
+            link: Some(target.into()),
+        }
+    }
+
+    /// Creates an inline square icon segment of `size` logical pixels.
+    #[inline]
+    pub fn icon(image: ImageId, size: f32) -> RichSegment {
+        RichSegment::Icon {
+            image,
+            size,
+            tint: Color::WHITE,
+            link: None,
+        }
+    }
+
+    /// Overrides the foreground color of a text segment (no-op on icons; see
+    /// [`RichSegment::with_tint`]).
+    #[inline]
+    pub fn with_color(mut self, color: Color) -> RichSegment {
+        if let RichSegment::Text {
+            color: ref mut c, ..
+        } = self
+        {
+            *c = Some(color);
+        }
+        self
+    }
+
+    /// Overrides the logical pixel size of this segment.
+    #[inline]
+    pub fn with_size(mut self, size: f32) -> RichSegment {
+        match &mut self {
+            RichSegment::Text { size: s, .. } => *s = Some(size),
+            RichSegment::Icon { size: s, .. } => *s = size,
+        }
+        self
+    }
+
+    /// Enables or disables italic slant on a text segment.
+    #[inline]
+    pub fn with_italic(mut self, italic: bool) -> RichSegment {
+        if let RichSegment::Text { italic: it, .. } = &mut self {
+            *it = italic;
+        }
+        self
+    }
+
+    /// Enables or disables an explicit underline on a text segment.
+    #[inline]
+    pub fn with_underline(mut self, underline: bool) -> RichSegment {
+        if let RichSegment::Text { underline: ul, .. } = &mut self {
+            *ul = underline;
+        }
+        self
+    }
+
+    /// Attaches a hyperlink `target` to this text or icon segment.
+    #[inline]
+    pub fn with_link(mut self, target: impl Into<String>) -> RichSegment {
+        let t = Some(target.into());
+        match &mut self {
+            RichSegment::Text { link, .. } | RichSegment::Icon { link, .. } => *link = t,
+        }
+        self
+    }
+
+    /// Overrides the multiplicative tint color on an icon segment.
+    #[inline]
+    pub fn with_tint(mut self, tint: Color) -> RichSegment {
+        if let RichSegment::Icon { tint: t, .. } = &mut self {
+            *t = tint;
+        }
+        self
+    }
+
+    /// Returns the hyperlink target attached to this segment, if any.
+    #[inline]
+    pub fn link_target(&self) -> Option<&str> {
+        match self {
+            RichSegment::Text { link, .. } | RichSegment::Icon { link, .. } => link.as_deref(),
+        }
+    }
+}
+
+/// Fluent builder for assembling inline [`RichSegment`] sequences.
+///
+/// # Examples
+/// ```fero
+/// use imui::prelude::*;
+///
+/// let rich = RichText::new()
+///     .text("Output: ")
+///     .colored("92 kW", Color::hex(0xF59E0B))
+///     .text(" · See ")
+///     .link("Purifier", "codex:building:purifier");
+/// assert_eq!(rich.segments().len(), 4);
+/// ```
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RichText {
+    segments: Vec<RichSegment>,
+}
+
+impl RichText {
+    /// Creates an empty [`RichText`] builder.
+    #[inline]
+    pub fn new() -> RichText {
+        RichText {
+            segments: Vec::new(),
+        }
+    }
+
+    /// Appends an arbitrary [`RichSegment`].
+    #[inline]
+    pub fn push(mut self, segment: RichSegment) -> RichText {
+        self.segments.push(segment);
+        self
+    }
+
+    /// Appends a plain text segment.
+    #[inline]
+    pub fn text(self, text: impl Into<String>) -> RichText {
+        self.push(RichSegment::text(text))
+    }
+
+    /// Appends a colored text segment.
+    #[inline]
+    pub fn colored(self, text: impl Into<String>, color: Color) -> RichText {
+        self.push(RichSegment::colored(text, color))
+    }
+
+    /// Appends an italic text segment.
+    #[inline]
+    pub fn italic(self, text: impl Into<String>) -> RichText {
+        self.push(RichSegment::italic(text))
+    }
+
+    /// Appends a hyperlink text segment using the theme accent color.
+    #[inline]
+    pub fn link(self, text: impl Into<String>, target: impl Into<String>) -> RichText {
+        self.push(RichSegment::link(text, target))
+    }
+
+    /// Appends a hyperlink text segment with an explicit `color`.
+    #[inline]
+    pub fn link_colored(
+        self,
+        text: impl Into<String>,
+        target: impl Into<String>,
+        color: Color,
+    ) -> RichText {
+        self.push(RichSegment::link_colored(text, target, color))
+    }
+
+    /// Appends an inline square icon segment.
+    #[inline]
+    pub fn icon(self, image: ImageId, size: f32) -> RichText {
+        self.push(RichSegment::icon(image, size))
+    }
+
+    /// Returns the underlying slice of [`RichSegment`]s.
+    #[inline]
+    pub fn segments(&self) -> &[RichSegment] {
+        &self.segments
+    }
+
+    /// Consumes the builder and returns the inner `Vec<RichSegment>`.
+    #[inline]
+    pub fn into_vec(self) -> Vec<RichSegment> {
+        self.segments
+    }
+
+    /// Returns `true` if no segments have been added.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+}
+
+impl AsRef<[RichSegment]> for RichText {
+    #[inline]
+    fn as_ref(&self) -> &[RichSegment] {
+        &self.segments
+    }
+}
+
+impl From<Vec<RichSegment>> for RichText {
+    #[inline]
+    fn from(segments: Vec<RichSegment>) -> RichText {
+        RichText { segments }
+    }
+}
+
+/// Interaction result returned by rich text widgets ([`crate::Ui::rich_label`],
+/// [`crate::Ui::rich_label_wrapped`], [`crate::Ui::rich_label_sized`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RichTextResponse {
+    /// Base widget interaction response covering the full rich text bounding rectangle.
+    pub response: Response,
+    /// Hyperlink target clicked with the primary mouse button this frame, if any.
+    pub clicked_link: Option<String>,
+    /// Hyperlink target clicked with the secondary (right) mouse button this frame, if any.
+    pub right_clicked_link: Option<String>,
+    /// Currently hovered hyperlink `(target, screen_rect)`, suitable for anchoring preview
+    /// tooltips directly beside the hovered link.
+    pub hovered_link: Option<(String, Rect)>,
+}
+
+/// Paintable content of a laid-out [`RichRun`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum RichRunKind {
+    /// A contiguous single-style text run on one line.
+    Text {
+        /// Text slice for this run.
+        text: String,
+        /// Optional explicit foreground color (`None` uses default body or link color).
+        color: Option<Color>,
+        /// Font size in logical pixels.
+        size: f32,
+        /// Italic slant flag.
+        italic: bool,
+        /// Explicit underline flag.
+        underline: bool,
+    },
+    /// An inline icon/image run on one line.
+    Icon {
+        /// Uploaded image handle.
+        image: ImageId,
+        /// Logical pixel size.
+        size: f32,
+        /// Multiplicative tint color.
+        tint: Color,
+    },
+}
+
+/// A single positioned inline element inside a [`RichLine`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RichRun {
+    /// Horizontal offset relative to the layout's left origin.
+    pub x: f32,
+    /// Advance width in logical pixels.
+    pub width: f32,
+    /// Visual height in logical pixels.
+    pub height: f32,
+    /// Optional hyperlink target attached to this run.
+    pub link: Option<String>,
+    /// Paintable content.
+    pub kind: RichRunKind,
+}
+
+/// One wrapped horizontal line inside a [`RichTextLayout`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RichLine {
+    /// Vertical offset relative to the layout's top origin.
+    pub y: f32,
+    /// Total occupied width of runs on this line.
+    pub width: f32,
+    /// Line height in logical pixels.
+    pub height: f32,
+    /// Positioned runs on this line in left-to-right order.
+    pub runs: Vec<RichRun>,
+}
+
+/// Styling options passed to [`RichTextLayout::paint`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct RichPaintStyle<'a> {
+    /// Default body text color for segments with `color: None` and no link.
+    pub default_color: Color,
+    /// Default resting color for hyperlinks with `color: None`.
+    pub link_color: Color,
+    /// Highlight color for hovered hyperlinks with `color: None`.
+    pub link_hover_color: Color,
+    /// Active (pressed) color for hyperlinks with `color: None`.
+    pub link_active_color: Color,
+    /// Active font collection ID passed to `Canvas::set_font_id`.
+    pub font_id: u32,
+    /// Hyperlink target currently hovered by the pointer, if any.
+    pub hovered_link: Option<&'a str>,
+    /// Hyperlink target currently pressed by the pointer, if any.
+    pub active_link: Option<&'a str>,
+}
+
+/// Solved multi-line rich text layout supporting exact bounding metrics, hyperlink hit-testing,
+/// and direct `canvas::Canvas` painting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RichTextLayout {
+    /// Maximum line width occupied across all lines.
+    pub width: f32,
+    /// Total layout height across all lines.
+    pub height: f32,
+    /// Wrapped lines in top-to-bottom order.
+    pub lines: Vec<RichLine>,
+}
+
+impl RichTextLayout {
+    /// Hit-tests `point` (in screen coordinates) against all hyperlink runs when this layout is
+    /// drawn at `origin`, returning `(target, union_screen_rect)` for the hovered link.
+    ///
+    /// When a hyperlink wraps across multiple lines, the returned [`Rect`] is the bounding rect of
+    /// the specific run under the pointer (so preview tooltips anchor cleanly to the hovered line).
+    pub fn hit_link(&self, origin: Vec2, point: Vec2) -> Option<(&str, Rect)> {
+        for line in &self.lines {
+            let ly = origin.y + line.y;
+            if point.y < ly || point.y > ly + line.height {
+                continue;
+            }
+            for run in &line.runs {
+                let Some(ref target) = run.link else {
+                    continue;
+                };
+                let rr = Rect::new(origin.x + run.x, ly, run.width, line.height);
+                if rr.contains(point) {
+                    return Some((target.as_str(), rr));
+                }
+            }
+        }
+        None
+    }
+
+    /// Paints every line, inline icon, styled text run, and hyperlink underline onto `canvas`
+    /// starting at `origin` (top-left).
+    pub fn paint(&self, canvas: &mut Canvas, origin: Vec2, style: RichPaintStyle<'_>) {
+        canvas.save();
+        canvas.set_font_id(style.font_id);
+        canvas.set_text_align(TextAlign::Left);
+        canvas.set_text_baseline(TextBaseline::Middle);
+
+        for line in &self.lines {
+            let ly = origin.y + line.y;
+            let cy = ly + line.height * 0.5;
+            for run in &line.runs {
+                let rx = origin.x + run.x;
+                let is_link = run.link.is_some();
+                let is_hovered = run
+                    .link
+                    .as_deref()
+                    .is_some_and(|t| style.hovered_link == Some(t));
+                let is_active = run
+                    .link
+                    .as_deref()
+                    .is_some_and(|t| style.active_link == Some(t));
+
+                match &run.kind {
+                    RichRunKind::Text {
+                        text,
+                        color,
+                        size,
+                        italic,
+                        underline,
+                    } => {
+                        let col = if is_link {
+                            if let Some(base) = *color {
+                                if is_active {
+                                    base.lerp(Color::BLACK, 0.18)
+                                } else if is_hovered {
+                                    base.lerp(Color::WHITE, 0.25)
+                                } else {
+                                    base
+                                }
+                            } else if is_active {
+                                style.link_active_color
+                            } else if is_hovered {
+                                style.link_hover_color
+                            } else {
+                                style.link_color
+                            }
+                        } else {
+                            color.unwrap_or(style.default_color)
+                        };
+
+                        canvas.set_text_italic(*italic);
+                        canvas.draw_text(text, rx, cy, *size, col);
+
+                        if *underline || is_link {
+                            let ul_alpha = if *underline || is_hovered || is_active {
+                                0.92
+                            } else {
+                                0.42
+                            };
+                            let ul_y = (cy + *size * 0.5 + 1.0).round();
+                            canvas.fill_rect(
+                                Rect::new(rx.round(), ul_y, run.width.round().max(1.0), 1.0),
+                                Paint::Solid(col.with_alpha(ul_alpha)),
+                            );
+                        }
+                    }
+                    RichRunKind::Icon { image, size, tint } => {
+                        let eff_tint = if is_link && is_hovered {
+                            tint.lerp(Color::WHITE, 0.22)
+                        } else {
+                            *tint
+                        };
+                        let ir = Rect::new(
+                            rx.round(),
+                            (cy - *size * 0.5).round(),
+                            size.round().max(1.0),
+                            size.round().max(1.0),
+                        );
+                        canvas.draw_image_ex(
+                            *image,
+                            ir,
+                            Rect::new(0.0, 0.0, 1.0, 1.0),
+                            eff_tint,
+                            0.0,
+                        );
+                    }
+                }
+            }
+        }
+
+        canvas.set_text_italic(false);
+        canvas.restore();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Word + CJK Line Wrapping Layout Engine
+// ---------------------------------------------------------------------------
+
+struct TextStyleKey<'a> {
+    color: Option<Color>,
+    size: f32,
+    italic: bool,
+    underline: bool,
+    link: Option<&'a str>,
+}
+
+enum Atom<'a> {
+    Newline,
+    Space {
+        style: TextStyleKey<'a>,
+    },
+    Word {
+        text: &'a str,
+        style: TextStyleKey<'a>,
+    },
+    Icon {
+        image: ImageId,
+        size: f32,
+        tint: Color,
+        link: Option<&'a str>,
+    },
+}
+
+fn tokenize_text<'a>(s: &'a str, style: &TextStyleKey<'a>, out: &mut Vec<Atom<'a>>) {
+    let mut i = 0usize;
+    let mut word_start: Option<usize> = None;
+
+    let flush_word = |start: &mut Option<usize>, end: usize, dst: &mut Vec<Atom<'a>>| {
+        if let Some(st) = start.take() {
+            if st < end {
+                dst.push(Atom::Word {
+                    text: &s[st..end],
+                    style: TextStyleKey {
+                        color: style.color,
+                        size: style.size,
+                        italic: style.italic,
+                        underline: style.underline,
+                        link: style.link,
+                    },
+                });
+            }
+        }
+    };
+
+    for (idx, ch) in s.char_indices() {
+        if ch == '\n' {
+            flush_word(&mut word_start, idx, &mut *out);
+            out.push(Atom::Newline);
+        } else if ch == '\r' {
+            flush_word(&mut word_start, idx, &mut *out);
+        } else if ch.is_whitespace() {
+            flush_word(&mut word_start, idx, &mut *out);
+            out.push(Atom::Space {
+                style: TextStyleKey {
+                    color: style.color,
+                    size: style.size,
+                    italic: style.italic,
+                    underline: style.underline,
+                    link: style.link,
+                },
+            });
+        } else if !ch.is_ascii() {
+            // CJK and other non-ASCII scripts wrap cleanly at character boundaries.
+            flush_word(&mut word_start, idx, &mut *out);
+            let next = idx + ch.len_utf8();
+            out.push(Atom::Word {
+                text: &s[idx..next],
+                style: TextStyleKey {
+                    color: style.color,
+                    size: style.size,
+                    italic: style.italic,
+                    underline: style.underline,
+                    link: style.link,
+                },
+            });
+        } else if word_start.is_none() {
+            word_start = Some(idx);
+        }
+        i = idx + ch.len_utf8();
+    }
+    flush_word(&mut word_start, i, &mut *out);
+}
+
+fn push_text_run(
+    runs: &mut Vec<RichRun>,
+    x: &mut f32,
+    text: &str,
+    w: f32,
+    style: &TextStyleKey<'_>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = runs.last_mut() {
+        if last.link.as_deref() == style.link {
+            if let RichRunKind::Text {
+                text: ref mut prev_t,
+                color,
+                size,
+                italic,
+                underline,
+            } = last.kind
+            {
+                if color == style.color
+                    && (size - style.size).abs() < 1e-4
+                    && italic == style.italic
+                    && underline == style.underline
+                {
+                    prev_t.push_str(text);
+                    last.width += w;
+                    *x += w;
+                    return;
+                }
+            }
+        }
+    }
+    runs.push(RichRun {
+        x: *x,
+        width: w,
+        height: style.size,
+        link: style.link.map(|s| s.to_string()),
+        kind: RichRunKind::Text {
+            text: text.to_string(),
+            color: style.color,
+            size: style.size,
+            italic: style.italic,
+            underline: style.underline,
+        },
+    });
+    *x += w;
+}
+
+/// Lays out `segments` into wrapped lines fitting within `max_width` (use `f32::INFINITY` for
+/// unwrapped single-line layout honoring only explicit `'\n'` line breaks).
+///
+/// `measure(text, font_size)` must return the logical pixel advance width of `text` at
+/// `font_size`. Adjacent text fragments with identical styling on the same line are automatically
+/// coalesced into a single [`RichRun`] to minimize draw calls and preserve kerning.
+pub fn layout_rich_text<F>(
+    segments: &[RichSegment],
+    max_width: f32,
+    default_size: f32,
+    min_line_height: f32,
+    measure: F,
+) -> RichTextLayout
+where
+    F: Fn(&str, f32) -> f32,
+{
+    let base_sz = default_size.max(4.0);
+    let base_lh = min_line_height.max(base_sz * 1.25);
+    let wrap_limit = if max_width.is_finite() {
+        max_width.max(16.0)
+    } else {
+        f32::INFINITY
+    };
+
+    let mut atoms: Vec<Atom<'_>> = Vec::with_capacity(segments.len() * 4);
+    for seg in segments {
+        match seg {
+            RichSegment::Text {
+                text,
+                color,
+                size,
+                italic,
+                underline,
+                link,
+            } => {
+                let st = TextStyleKey {
+                    color: *color,
+                    size: size.unwrap_or(base_sz).max(4.0),
+                    italic: *italic,
+                    underline: *underline,
+                    link: link.as_deref(),
+                };
+                tokenize_text(text, &st, &mut atoms);
+            }
+            RichSegment::Icon {
+                image,
+                size,
+                tint,
+                link,
+            } => {
+                let eff_sz = if *size > 0.0 { *size } else { base_sz };
+                atoms.push(Atom::Icon {
+                    image: *image,
+                    size: eff_sz,
+                    tint: *tint,
+                    link: link.as_deref(),
+                });
+            }
+        }
+    }
+
+    let mut lines: Vec<RichLine> = Vec::new();
+    let mut cur_runs: Vec<RichRun> = Vec::new();
+    let mut cur_x = 0.0f32;
+    let mut cur_h = base_lh;
+    let mut y = 0.0f32;
+    let mut max_line_w = 0.0f32;
+    let mut auto_wrapped = false;
+
+    let commit_line = |lines: &mut Vec<RichLine>,
+    runs: &mut Vec<RichRun>,
+    cur_x: &mut f32,
+    cur_h: &mut f32,
+    y: &mut f32,
+    max_line_w: &mut f32| {
+        let lw = *cur_x;
+        let lh = *cur_h;
+        *max_line_w = (*max_line_w).max(lw);
+        lines.push(RichLine {
+            y: *y,
+            width: lw,
+            height: lh,
+            runs: std::mem::take(runs),
+        });
+        *y += lh;
+        *cur_x = 0.0;
+        *cur_h = base_lh;
+    };
+
+    for atom in atoms {
+        match atom {
+            Atom::Newline => {
+                commit_line(
+                    &mut lines,
+                    &mut cur_runs,
+                    &mut cur_x,
+                    &mut cur_h,
+                    &mut y,
+                    &mut max_line_w,
+                );
+                auto_wrapped = false;
+            }
+            Atom::Space { style } => {
+                // Skip leading spaces immediately after an automatic line wrap (preserve explicit
+                // indentation after `'\n'`).
+                if cur_runs.is_empty() && auto_wrapped {
+                    continue;
+                }
+                let sw = measure(" ", style.size);
+                if wrap_limit.is_finite() && !cur_runs.is_empty() && cur_x + sw > wrap_limit {
+                    commit_line(
+                        &mut lines,
+                        &mut cur_runs,
+                        &mut cur_x,
+                        &mut cur_h,
+                        &mut y,
+                        &mut max_line_w,
+                    );
+                    auto_wrapped = true;
+                    continue;
+                }
+                cur_h = cur_h.max(style.size * 1.35);
+                push_text_run(&mut cur_runs, &mut cur_x, " ", sw, &style);
+                auto_wrapped = false;
+            }
+            Atom::Word { text, style } => {
+                let w = measure(text, style.size);
+                if wrap_limit.is_finite() && !cur_runs.is_empty() && cur_x + w > wrap_limit {
+                    commit_line(
+                        &mut lines,
+                        &mut cur_runs,
+                        &mut cur_x,
+                        &mut cur_h,
+                        &mut y,
+                        &mut max_line_w,
+                    );
+                }
+
+                // If a single long ASCII word exceeds `wrap_limit`, split it by character so it
+                // never overflows the container's right edge.
+                if wrap_limit.is_finite() && w > wrap_limit && text.chars().count() > 1 {
+                    for (ci, ch) in text.char_indices() {
+                        let piece = &text[ci..ci + ch.len_utf8()];
+                        let cw = measure(piece, style.size);
+                        if !cur_runs.is_empty() && cur_x + cw > wrap_limit {
+                            commit_line(
+                                &mut lines,
+                                &mut cur_runs,
+                                &mut cur_x,
+                                &mut cur_h,
+                                &mut y,
+                                &mut max_line_w,
+                            );
+                        }
+                        cur_h = cur_h.max(style.size * 1.35);
+                        push_text_run(&mut cur_runs, &mut cur_x, piece, cw, &style);
+                    }
+                } else {
+                    cur_h = cur_h.max(style.size * 1.35);
+                    push_text_run(&mut cur_runs, &mut cur_x, text, w, &style);
+                }
+                auto_wrapped = false;
+            }
+            Atom::Icon {
+                image,
+                size,
+                tint,
+                link,
+            } => {
+                let pad_r = if cur_runs.is_empty() { 0.0 } else { 2.0 };
+                let total_w = pad_r + size;
+                if wrap_limit.is_finite() && !cur_runs.is_empty() && cur_x + total_w > wrap_limit {
+                    commit_line(
+                        &mut lines,
+                        &mut cur_runs,
+                        &mut cur_x,
+                        &mut cur_h,
+                        &mut y,
+                        &mut max_line_w,
+                    );
+                }
+                let x_pos = cur_x + if cur_runs.is_empty() { 0.0 } else { 2.0 };
+                cur_h = cur_h.max(size + 2.0);
+                cur_runs.push(RichRun {
+                    x: x_pos,
+                    width: size,
+                    height: size,
+                    link: link.map(|s| s.to_string()),
+                    kind: RichRunKind::Icon { image, size, tint },
+                });
+                cur_x = x_pos + size + 2.0;
+                auto_wrapped = false;
+            }
+        }
+    }
+
+    if !cur_runs.is_empty() || lines.is_empty() {
+        commit_line(
+            &mut lines,
+            &mut cur_runs,
+            &mut cur_x,
+            &mut cur_h,
+            &mut y,
+            &mut max_line_w,
+        );
+    }
+
+    // Recompute exact width of merged text runs so kerning/ligatures match the final drawn text.
+    let mut final_max_w = 0.0f32;
+    for line in &mut lines {
+        let mut lx = 0.0f32;
+        for (ri, run) in line.runs.iter_mut().enumerate() {
+            match &run.kind {
+                RichRunKind::Text { text, size, .. } => {
+                    let exact_w = measure(text, *size);
+                    run.x = lx;
+                    run.width = exact_w;
+                    lx += exact_w;
+                }
+                RichRunKind::Icon { size, .. } => {
+                    let lead = if ri == 0 { 0.0 } else { 2.0 };
+                    run.x = lx + lead;
+                    run.width = *size;
+                    lx = run.x + *size + 2.0;
+                }
+            }
+        }
+        line.width = lx;
+        final_max_w = final_max_w.max(lx);
+    }
+
+    RichTextLayout {
+        width: final_max_w,
+        height: y,
+        lines,
+    }
+}

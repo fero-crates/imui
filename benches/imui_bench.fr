@@ -121,3 +121,27 @@ fn bench_imui_text_edit_frame(b: &mut Bencher) {
         black_box(canvas.draw_batch_count());
     });
 }
+
+#[bench]
+fn bench_imui_rich_text_wrapped(b: &mut Bencher) {
+    let mut ctx = Context::new();
+    let rich = RichText::new()
+        .text("Output: ")
+        .colored("92.5 kW", Color::hex(0xF59E0B))
+        .text(" / Rated ")
+        .colored("126.5 kW", Color::hex(0x38BDF8))
+        .text(" · Requires ")
+        .link("Clean Water", "codex:water")
+        .text(" and ")
+        .link_colored("Coal Reserve", "codex:item:coal", Color::hex(0x34D399))
+        .text(" for optimal efficiency under Sandstorm conditions.");
+
+    b.iter(|| {
+        let canvas = ctx.run(640.0, 400.0, 1.0 / 60.0, |ui| {
+            ui.panel("rich", Rect::new(16.0, 16.0, 320.0, 220.0), None, |ui| {
+                black_box(ui.rich_label_wrapped(rich.segments()));
+            });
+        });
+        black_box(canvas.draw_batch_count());
+    });
+}

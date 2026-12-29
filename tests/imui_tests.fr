@@ -1961,3 +1961,248 @@ fn test_window_wheel_line_vs_pixel_scaling() {
     assert!((pixel_input.scroll_delta.x - 6.5).abs() < 1e-4);
     assert!((pixel_input.scroll_delta.y + 12.0).abs() < 1e-4);
 }
+
+#[test]
+fn test_rich_text_layout_wrapping_spaces_cjk_and_icons() {
+    let measure = |s: &str, sz: f32| -> f32 {
+        s.chars()
+            .map(|c| if c.is_ascii() { sz * 0.55 } else { sz })
+            .sum()
+    };
+
+    // Preserve boundary whitespace between differently styled spans
+    let spans = RichText::new()
+        .text("Output: ")
+        .colored("92 kW", Color::hex(0xF59E0B))
+        .text(" / ")
+        .colored("120 kW", Color::hex(0x34D399));
+    let single = layout_rich_text(spans.segments(), f32::INFINITY, 12.0, 18.0, measure);
+    assert_eq!(single.lines.len(), 1);
+    assert_eq!(single.lines[0].runs.len(), 4);
+    match &single.lines[0].runs[0].kind {
+        imui::RichRunKind::Text { text, .. } => assert_eq!(text, "Output: "),
+        _ => panic!("expected text run"),
+    }
+
+    // Explicit newline keeps leading indentation on next line; automatic wrap skips leading space
+    let ml = RichText::new()
+        .text("First line\n  Indented")
+        .text("\n第三行包含超长中文段落自动折行测试验证字符断行")
+        .icon(ImageId(7), 14.0)
+        .text(" Supercalifragilisticexpialidocious");
+    let wrapped = layout_rich_text(ml.segments(), 120.0, 12.0, 18.0, measure);
+    assert!(
+        wrapped.lines.len() >= 5,
+        "expected wrapping across CJK and long word, got {} lines",
+        wrapped.lines.len()
+    );
+    for line in &wrapped.lines {
+        assert!(
+            line.width <= 128.0,
+            "wrapped line exceeded width budget: {}",
+            line.width
+        );
+    }
+    match &wrapped.lines[1].runs[0].kind {
+        imui::RichRunKind::Text { text, .. } => {
+            assert!(
+            text.starts_with("  Indented"),
+            "expected preserved explicit indentation, got {:?}",
+            text
+        )
+        }
+        _ => panic!("expected indented text run"),
+    }
+}
+
+#[test]
+fn test_rich_text_hyperlink_hover_click_right_click_and_drag_guard() {
+    let mut ctx = Context::new();
+    let rich = RichText::new()
+        .text("See ")
+        .link("Purifier", "codex:building:purifier")
+        .text(" and ")
+        .link_colored("Acid", "codex:status:acid", Color::hex(0x84CC16))
+        .text(".");
+
+    let mut panel_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut widget_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut layout_snap: Option<RichTextLayout> = None;
+
+    // Frame 1: settle layout and record link coordinates
+    ctx.run(500.0, 240.0, 1.0 / 60.0, |ui| {
+        panel_rect = ui.panel("codex", Rect::new(20.0, 20.0, 320.0, 160.0), None, |ui| {
+            let res = ui.rich_label(rich.segments());
+            widget_rect = res.response.rect;
+            layout_snap = Some(ui.layout_rich_text(
+                rich.segments(),
+                f32::INFINITY,
+                ui.theme().metrics.font_size,
+                (ui.theme().metrics.font_size * 1.42).max(18.0),
+            ));
+        });
+    });
+    assert!(panel_rect.width > 0.0);
+    let laid = layout_snap.expect("layout recorded");
+    let link_a = &laid.lines[0].runs[1];
+    let link_b = &laid.lines[0].runs[3];
+    assert_eq!(link_a.link.as_deref(), Some("codex:building:purifier"));
+    assert_eq!(link_b.link.as_deref(), Some("codex:status:acid"));
+
+    let y_mid = widget_rect.center().y;
+    let pt_a = Vec2::new(widget_rect.x + link_a.x + link_a.width * 0.5, y_mid);
+    let pt_b = Vec2::new(widget_rect.x + link_b.x + link_b.width * 0.5, y_mid);
+
+    // Frame 2: hover link A -> Pointer cursor + hovered_link + wants_pointer
+    ctx.input_mut().set_mouse_pos(pt_a.x, pt_a.y);
+    let mut res2 = RichTextResponse::default();
+    ctx.run(500.0, 240.0, 1.0 / 60.0, |ui| {
+        ui.panel("codex", Rect::new(20.0, 20.0, 320.0, 160.0), None, |ui| {
+            res2 = ui.rich_label(rich.segments());
+        });
+    });
+    assert_eq!(ctx.cursor_icon(), CursorIcon::Pointer);
+    assert!(ctx.wants_pointer());
+    assert_eq!(
+        res2.hovered_link.as_ref().map(|(t, _)| t.as_str()),
+        Some("codex:building:purifier")
+    );
+    assert!(res2.clicked_link.is_none());
+
+    // Frame 3 & 4: press and release on link A -> clicked_link == purifier
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(500.0, 240.0, 1.0 / 60.0, |ui| {
+        ui.panel("codex", Rect::new(20.0, 20.0, 320.0, 160.0), None, |ui| {
+            let _ = ui.rich_label(rich.segments());
+        });
+    });
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    let mut res4 = RichTextResponse::default();
+    ctx.run(500.0, 240.0, 1.0 / 60.0, |ui| {
+        ui.panel("codex", Rect::new(20.0, 20.0, 320.0, 160.0), None, |ui| {
+            res4 = ui.rich_label(rich.segments());
+        });
+    });
+    assert_eq!(
+        res4.clicked_link.as_deref(),
+        Some("codex:building:purifier")
+    );
+
+    // Frame 5 & 6: press on link A, drag to link B, release -> must NOT click link B
+    ctx.input_mut().set_mouse_pos(pt_a.x, pt_a.y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(500.0, 240.0, 1.0 / 60.0, |ui| {
+        ui.panel("codex", Rect::new(20.0, 20.0, 320.0, 160.0), None, |ui| {
+            let _ = ui.rich_label(rich.segments());
+        });
+    });
+    ctx.input_mut().set_mouse_pos(pt_b.x, pt_b.y);
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    let mut res6 = RichTextResponse::default();
+    ctx.run(500.0, 240.0, 1.0 / 60.0, |ui| {
+        ui.panel("codex", Rect::new(20.0, 20.0, 320.0, 160.0), None, |ui| {
+            res6 = ui.rich_label(rich.segments());
+        });
+    });
+    assert!(res6.clicked_link.is_none());
+
+    // Frame 7 & 8: right-click on link B -> right_clicked_link == acid
+    ctx.input_mut().set_mouse_pos(pt_b.x, pt_b.y);
+    ctx.input_mut().mouse_down(MouseButton::Right);
+    ctx.run(500.0, 240.0, 1.0 / 60.0, |ui| {
+        ui.panel("codex", Rect::new(20.0, 20.0, 320.0, 160.0), None, |ui| {
+            let _ = ui.rich_label(rich.segments());
+        });
+    });
+    ctx.input_mut().mouse_up(MouseButton::Right);
+    let mut res8 = RichTextResponse::default();
+    ctx.run(500.0, 240.0, 1.0 / 60.0, |ui| {
+        ui.panel("codex", Rect::new(20.0, 20.0, 320.0, 160.0), None, |ui| {
+            res8 = ui.rich_label(rich.segments());
+        });
+    });
+    assert_eq!(
+        res8.right_clicked_link.as_deref(),
+        Some("codex:status:acid")
+    );
+}
+
+#[test]
+fn test_rich_label_wrapped_multiline_link_and_disabled_scope() {
+    let mut ctx = Context::new();
+    let rich = RichText::new()
+        .text("Long prefix text pushing the hyperlink onto two lines: ")
+        .link("Reinforced Steam Turbine Generator", "codex:building:steam")
+        .text(" tail.");
+
+    let mut rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut laid: Option<RichTextLayout> = None;
+
+    // Frame 1 & 2: settle wrapped height
+    for _ in 0..2 {
+        ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+            ui.panel("wrap_p", Rect::new(10.0, 10.0, 180.0, 220.0), None, |ui| {
+                let res = ui.rich_label_wrapped(rich.segments());
+                rect = res.response.rect;
+                laid = Some(ui.layout_rich_text(
+                    rich.segments(),
+                    rect.width.max(24.0),
+                    ui.theme().metrics.font_size,
+                    (ui.theme().metrics.font_size * 1.42).max(18.0),
+                ));
+            });
+        });
+    }
+
+    let laid = laid.expect("wrapped layout");
+    let link_runs: Vec<(f32, f32, f32, f32)> = laid
+        .lines
+        .iter()
+        .flat_map(|l| {
+            l.runs
+                .iter()
+                .filter(|r| r.link.as_deref() == Some("codex:building:steam"))
+                .map(move |r| {
+                    (
+                        rect.x + r.x + r.width * 0.5,
+                        rect.y + l.y + l.height * 0.5,
+                        r.width,
+                        l.height,
+                    )
+                })
+        })
+        .collect();
+    assert!(
+        link_runs.len() >= 2,
+        "expected wrapped hyperlink across >= 2 lines, got {} runs",
+        link_runs.len()
+    );
+
+    // Hovering the second wrapped line of the hyperlink still hits the same target
+    let second_pt = link_runs[1];
+    ctx.input_mut().set_mouse_pos(second_pt.0, second_pt.1);
+    let mut hov_res = RichTextResponse::default();
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("wrap_p", Rect::new(10.0, 10.0, 180.0, 220.0), None, |ui| {
+            hov_res = ui.rich_label_wrapped(rich.segments());
+        });
+    });
+    assert_eq!(
+        hov_res.hovered_link.as_ref().map(|(t, _)| t.as_str()),
+        Some("codex:building:steam")
+    );
+
+    // Inside `with_enabled(false)`, hyperlink hover and click must be suppressed
+    let mut dis_res = RichTextResponse::default();
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(400.0, 300.0, 1.0 / 60.0, |ui| {
+        ui.panel("wrap_p", Rect::new(10.0, 10.0, 180.0, 220.0), None, |ui| {
+            ui.with_enabled(false, |ui| {
+                dis_res = ui.rich_label_wrapped(rich.segments());
+            });
+        });
+    });
+    assert!(dis_res.hovered_link.is_none());
+    assert!(dis_res.clicked_link.is_none());
+    assert_ne!(ctx.cursor_icon(), CursorIcon::Pointer);
+}

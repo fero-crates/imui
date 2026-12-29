@@ -59,6 +59,7 @@ mod input;
 mod layout_bridge;
 mod memory;
 mod painter;
+mod rich;
 mod text_edit;
 mod theme;
 mod ui;
@@ -83,6 +84,10 @@ pub use data_widgets::TableColumn;
 pub use id::WidgetId;
 pub use input::{CursorIcon, InputState, Key, Modifiers, MouseButton};
 pub use painter::{DefaultPainter, StylePainter, TextInputView};
+pub use rich::{
+    RichLine, RichPaintStyle, RichRun, RichRunKind, RichSegment, RichText, RichTextLayout,
+    RichTextResponse, layout_rich_text,
+};
 pub use theme::{ButtonKind, Easing, Metrics, Padding, Palette, Theme, WidgetState};
 pub use ui::Ui;
 
@@ -94,7 +99,8 @@ pub mod prelude {
     pub use crate::{
         AlignItems, ButtonKind, Color, Context, CursorIcon, DefaultPainter, Dimension, Easing,
         GridTrack, ImageId, InputState, JustifyContent, Key, LayoutStyle, Metrics, Modifiers,
-        MouseButton, Padding, Palette, Rect, Response, StylePainter, TableColumn, TextInputView,
-        Theme, Ui, WidgetId, WidgetState, WindowOptions,
+        MouseButton, Padding, Palette, Rect, Response, RichPaintStyle, RichSegment, RichText,
+        RichTextLayout, RichTextResponse, StylePainter, TableColumn, TextInputView, Theme, Ui,
+        WidgetId, WidgetState, WindowOptions, layout_rich_text,
     };
 }

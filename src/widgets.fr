@@ -9,6 +9,7 @@ use crate::{
     input::{CursorIcon, Key},
     layout_bridge::{Direction, NodeMeta, wrap_text_lines},
     painter::StylePainter,
+    rich::{RichPaintStyle, RichSegment, RichTextLayout, RichTextResponse, layout_rich_text},
     theme::ButtonKind,
     ui::Ui,
 };
@@ -108,6 +109,254 @@ impl<'a> Ui<'a> {
             rect,
             hovered: self.is_hovered_rect(rect),
             ..Response::default()
+        }
+    }
+
+    /// Computes a font-measured [`RichTextLayout`] using the active theme font and `max_width`
+    /// (`f32::INFINITY` for unwrapped single-line layout), useful for custom canvas overlays and
+    /// tooltips that want exact rich text sizing and rendering.
+    pub fn layout_rich_text(
+        &self,
+        segments: &[RichSegment],
+        max_width: f32,
+        font_size: f32,
+        line_height: f32,
+    ) -> RichTextLayout {
+        let font_id = self.theme().metrics.font_id;
+        layout_rich_text(segments, max_width, font_size, line_height, |s, sz| {
+            self.measurer.width(s, sz, font_id)
+        })
+    }
+
+    /// Draws inline rich text (multiple colors, italics, inline icons, and interactive hyperlinks)
+    /// sized intrinsically to its content (honoring explicit `'\n'` breaks).
+    ///
+    /// # Examples
+    /// ```fero
+    /// use imui::prelude::*;
+    ///
+    /// let mut ctx = Context::new();
+    /// let rich = RichText::new()
+    ///     .text("Output: ")
+    ///     .colored("92 kW", Color::hex(0xF59E0B))
+    ///     .text(" · ")
+    ///     .link("Codex", "codex:power");
+    /// ctx.run(400.0, 120.0, 1.0 / 60.0, |ui| {
+    ///     let res = ui.rich_label(rich.segments());
+    ///     if let Some(target) = res.clicked_link {
+    ///         let _ = target;
+    ///     }
+    /// });
+    /// ```
+    pub fn rich_label(&mut self, segments: &[RichSegment]) -> RichTextResponse {
+        let sz = self.theme().metrics.font_size;
+        self.rich_label_sized(segments, sz, false)
+    }
+
+    /// Draws multi-line rich text automatically wrapped to fit the remaining available width
+    /// (supporting Latin word boundaries, CJK character wrapping, inline icons, and clickable
+    /// hyperlinks that may span across wrapped lines).
+    pub fn rich_label_wrapped(&mut self, segments: &[RichSegment]) -> RichTextResponse {
+        let sz = self.theme().metrics.font_size;
+        self.rich_label_sized(segments, sz, true)
+    }
+
+    /// Draws rich text with an explicit base `font_size` and `wrap` toggle.
+    pub fn rich_label_sized(
+        &mut self,
+        segments: &[RichSegment],
+        font_size: f32,
+        wrap: bool,
+    ) -> RichTextResponse {
+        let seq = self.next_auto_seq();
+        let id = self.current_id().child("rlbl").index(seq);
+        let theme = self.theme_rc();
+        let sz = font_size.max(4.0);
+        let font_id = theme.metrics.font_id;
+        let line_h = (sz * 1.42).max(18.0);
+        let avail_w = self.available_rect().width.max(24.0);
+        let init_max_w = if wrap { avail_w } else { f32::INFINITY };
+        let init_layout = layout_rich_text(segments, init_max_w, sz, line_h, |s, ssz| {
+            self.measurer.width(s, ssz, font_id)
+        });
+
+        let segs_meas = segments.to_vec();
+        let (node, rect) = if wrap {
+            let style = self.apply_next_item_style(LayoutStyle {
+                size: LayoutSize::new(pct(1.0), auto()),
+                flex_shrink: 0.0,
+                ..LayoutStyle::default()
+            });
+            let node = self.layout_tree.leaf_with(
+                style,
+                NodeMeta::widget(id).with_measure(move |known, avail, measure_w| {
+                    let mw = known
+                        .width
+                        .or_else(|| avail.width.into_option())
+                        .unwrap_or(240.0)
+                        .max(24.0);
+                    let laid = layout_rich_text(&segs_meas, mw, sz, line_h, |s, ssz| {
+                        measure_w(s, ssz, font_id)
+                    });
+                    LayoutSize::new(mw, laid.height.max(line_h))
+                }),
+            );
+            let len = self.layout_stack.len();
+            let scroll_dy = self.layout_stack[len - 1].scroll_delta_y;
+            let fallback = self.layout_stack[len - 1]
+                .advance_fallback(avail_w, init_layout.height.max(line_h));
+            let rect = match self.memory.prev_rects.get(&id.0).copied() {
+                Some(mut prev) => {
+                    prev.y -= scroll_dy;
+                    prev
+                }
+                None => fallback,
+            };
+            (node, rect)
+        } else {
+            let w = init_layout.width + 2.0;
+            let h = match self.cur_layout().dir {
+                Direction::Vertical => init_layout.height.max(line_h),
+                Direction::Horizontal => {
+                    theme.metrics.row_height.max(init_layout.height.max(line_h))
+                }
+            };
+            let fallback_w = match self.cur_layout().dir {
+                Direction::Vertical => w.min(avail_w),
+                Direction::Horizontal => w,
+            };
+            let style = self.intrinsic_leaf_style(w, h);
+            self.alloc_leaf_widget(Some(id), style, fallback_w, h)
+        };
+
+        // Hit-test hyperlinks against the resolved rectangle (exact on steady-state frames,
+        // fallback on Frame 1) while respecting enabled state, clipping, and occlusion.
+        let hit_layout = if wrap && (rect.width - init_max_w).abs() > 0.5 && rect.width > 16.0 {
+            layout_rich_text(segments, rect.width, sz, line_h, |s, ssz| {
+                self.measurer.width(s, ssz, font_id)
+            })
+        } else {
+            init_layout
+        };
+        let y_off = if !wrap {
+            ((rect.height - hit_layout.height) * 0.5).max(0.0)
+        } else {
+            0.0
+        };
+        let origin = Vec2::new(rect.x, rect.y + y_off);
+
+        let disabled = !self.is_enabled();
+        let clip = self.cur_layout().clip;
+        let hit_clip = rect.intersect(clip);
+        let mpos = self.input.mouse_pos;
+        let blocked = self.is_blocked_at(mpos);
+        let inside_widget =
+            !blocked && hit_clip.width > 0.0 && hit_clip.height > 0.0 && hit_clip.contains(mpos);
+
+        let mut hovered_link: Option<(String, Rect)> = None;
+        let mut clicked_link: Option<String> = None;
+        let mut right_clicked_link: Option<String> = None;
+        let mut active_link: Option<String> = None;
+
+        if !disabled && inside_widget {
+            if let Some((target, link_rect)) = hit_layout.hit_link(origin, mpos) {
+                let link_wid = id.child("link").child(target);
+                let can_hover =
+                    self.memory.active.is_none() || self.memory.active == Some(link_wid);
+                if can_hover {
+                    let target_s = target.to_string();
+                    self.memory.hot = Some(link_wid);
+                    self.memory.pointer_over_ui = true;
+                    *self.cursor = CursorIcon::Pointer;
+                    hovered_link = Some((target_s.clone(), link_rect));
+                    if self.input.left_pressed {
+                        self.memory.active = Some(link_wid);
+                    }
+                    if self.memory.active == Some(link_wid) {
+                        active_link = Some(target_s.clone());
+                        if self.input.left_released {
+                            clicked_link = Some(target_s.clone());
+                        }
+                    }
+                    if self.input.right_released {
+                        right_clicked_link = Some(target_s);
+                    }
+                }
+            }
+        }
+
+        // Preserve active visual highlight while pointer is still held down on a link.
+        if !disabled && active_link.is_none() && self.memory.active.is_some() {
+            for seg in segments {
+                if let Some(target) = seg.link_target() {
+                    if self.memory.active == Some(id.child("link").child(target)) {
+                        active_link = Some(target.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+
+        let is_active = active_link.is_some();
+        let segs_paint = segments.to_vec();
+        let hov_target = hovered_link.as_ref().map(|(t, _)| t.clone());
+        let act_target = active_link;
+        let def_col = if disabled {
+            theme.palette.text_muted
+        } else {
+            theme.palette.text
+        };
+        let link_col = if disabled {
+            theme.palette.text_muted
+        } else {
+            theme.palette.accent
+        };
+        let link_hov_col = theme.palette.accent_hover;
+        let link_act_col = theme.palette.accent_active;
+
+        self.paint_node(node, move |ctx, r| {
+            let mw = if wrap {
+                r.width.max(24.0)
+            } else {
+                f32::INFINITY
+            };
+            let laid = layout_rich_text(&segs_paint, mw, sz, line_h, |s, ssz| {
+                ctx.measure_text(s, ssz, font_id)
+            });
+            let py_off = if !wrap {
+                ((r.height - laid.height) * 0.5).max(0.0)
+            } else {
+                0.0
+            };
+            laid.paint(
+                ctx.canvas,
+                Vec2::new(r.x, r.y + py_off),
+                RichPaintStyle {
+                    default_color: def_col,
+                    link_color: link_col,
+                    link_hover_color: link_hov_col,
+                    link_active_color: link_act_col,
+                    font_id,
+                    hovered_link: hov_target.as_deref(),
+                    active_link: act_target.as_deref(),
+                },
+            );
+        });
+
+        let response = Response {
+            id,
+            rect,
+            hovered: inside_widget,
+            active: is_active,
+            clicked: clicked_link.is_some(),
+            right_clicked: right_clicked_link.is_some(),
+            ..Response::default()
+        };
+        RichTextResponse {
+            response,
+            clicked_link,
+            right_clicked_link,
+            hovered_link,
         }
     }
 
