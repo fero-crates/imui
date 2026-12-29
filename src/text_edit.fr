@@ -5,7 +5,7 @@ use canvas::{Paint, Rect, TextAlign, TextBaseline};
 
 use crate::{
     context::Response,
-    input::{CursorIcon, Key},
+    input::{CursorIcon, InputState, Key, TypedStep},
     painter::TextInputView,
     ui::Ui,
 };
@@ -18,6 +18,8 @@ struct TextEditMemory {
     scroll_x: f32,
     scroll_y: f32,
     blink_time: f32,
+    /// The caret position the view was last scrolled to.
+    shown_cursor: Option<usize>,
 }
 
 impl TextEditMemory {
@@ -28,6 +30,7 @@ impl TextEditMemory {
             scroll_x: 0.0,
             scroll_y: 0.0,
             blink_time: 0.0,
+            shown_cursor: None,
         }
     }
 
@@ -44,6 +47,24 @@ impl TextEditMemory {
             (self.anchor, self.cursor)
         }
     }
+
+    /// Moves the caret, and with it the other end of the selection unless `extend` is set.
+    fn move_to(&mut self, pos: usize, extend: bool) {
+        self.cursor = pos;
+        if !extend {
+            self.anchor = pos;
+        }
+        self.blink_time = 0.0;
+    }
+}
+
+/// What the typing of one frame did to a text field.
+#[derive(Default)]
+struct EditOutcome {
+    /// The text was changed.
+    edited: bool,
+    /// Enter was pressed in a single-line field.
+    submitted: bool,
 }
 
 fn delete_selection(chars: &mut Vec<char>, te: &mut TextEditMemory) -> bool {
@@ -68,6 +89,168 @@ fn selected_string(chars: &[char], te: &TextEditMemory) -> String {
     } else {
         chars.iter().collect()
     }
+}
+
+/// Replaces the selection by `text`, dropping control characters (other than `\n` when
+/// `multiline`). Returns `true` if anything was inserted.
+fn insert_text(
+    chars: &mut Vec<char>,
+    te: &mut TextEditMemory,
+    text: &str,
+    multiline: bool,
+) -> bool {
+    let incoming: Vec<char> = text
+        .chars()
+        .filter(|&ch| (multiline && ch == '\n') || !ch.is_control())
+        .collect();
+    if incoming.is_empty() {
+        return false;
+    }
+    let _ = delete_selection(&mut *chars, &mut *te);
+    let at = te.cursor.min(chars.len());
+    let end = at + incoming.len();
+    chars.splice(at..at, incoming);
+    te.cursor = end;
+    te.anchor = end;
+    true
+}
+
+/// Applies this frame's keys and text to `chars` in the order they came. While the input method
+/// is `composing` the keys belong to it and only the text is taken.
+fn apply_typing(
+    input: &mut InputState,
+    chars: &mut Vec<char>,
+    te: &mut TextEditMemory,
+    multiline: bool,
+    composing: bool,
+) -> EditOutcome {
+    let mut out = EditOutcome::default();
+    let shift = input.modifiers.shift;
+    let cmd = input.modifiers.command();
+    for step in input.typed_steps() {
+        let key = match step {
+            TypedStep::Text(text) => {
+                if !cmd && insert_text(&mut *chars, &mut *te, &text, multiline) {
+                    out.edited = true;
+                }
+                continue;
+            }
+            TypedStep::Key(_) if composing => continue,
+            TypedStep::Key(key) => key,
+        };
+        match key {
+            Key::A if cmd => {
+                te.anchor = 0;
+                te.cursor = chars.len();
+                te.blink_time = 0.0;
+            }
+            Key::C if cmd => {
+                input.clipboard_output = Some(selected_string(&*chars, &*te));
+            }
+            Key::X if cmd => {
+                if te.has_selection() {
+                    input.clipboard_output = Some(selected_string(&*chars, &*te));
+                    if delete_selection(&mut *chars, &mut *te) {
+                        out.edited = true;
+                    }
+                }
+            }
+            Key::V if cmd => {
+                if insert_text(&mut *chars, &mut *te, &input.clipboard_text, multiline) {
+                    out.edited = true;
+                }
+            }
+            Key::ArrowLeft => {
+                let to = if !shift && te.has_selection() {
+                    te.selection_range().0
+                } else {
+                    te.cursor.saturating_sub(1)
+                };
+                te.move_to(to, shift);
+            }
+            Key::ArrowRight => {
+                let to = if !shift && te.has_selection() {
+                    te.selection_range().1
+                } else {
+                    (te.cursor + 1).min(chars.len())
+                };
+                te.move_to(to, shift);
+            }
+            Key::ArrowUp if multiline => {
+                let lines = split_line_ranges(&*chars);
+                let (li, col) = char_to_line_col(&lines, te.cursor);
+                let to = if li > 0 {
+                    let (ps, pe) = lines[li - 1];
+                    ps + col.min(pe - ps)
+                } else {
+                    0
+                };
+                te.move_to(to, shift);
+            }
+            Key::ArrowDown if multiline => {
+                let lines = split_line_ranges(&*chars);
+                let (li, col) = char_to_line_col(&lines, te.cursor);
+                let to = if li + 1 < lines.len() {
+                    let (ns, ne) = lines[li + 1];
+                    ns + col.min(ne - ns)
+                } else {
+                    chars.len()
+                };
+                te.move_to(to, shift);
+            }
+            Key::Home => {
+                let to = if multiline {
+                    let lines = split_line_ranges(&*chars);
+                    lines[char_to_line_col(&lines, te.cursor).0].0
+                } else {
+                    0
+                };
+                te.move_to(to, shift);
+            }
+            Key::End => {
+                let to = if multiline {
+                    let lines = split_line_ranges(&*chars);
+                    lines[char_to_line_col(&lines, te.cursor).0].1
+                } else {
+                    chars.len()
+                };
+                te.move_to(to, shift);
+            }
+            Key::Backspace => {
+                if delete_selection(&mut *chars, &mut *te) {
+                    out.edited = true;
+                } else if te.cursor > 0 {
+                    te.move_to(te.cursor - 1, false);
+                    chars.remove(te.cursor);
+                    out.edited = true;
+                }
+            }
+            Key::Delete => {
+                if delete_selection(&mut *chars, &mut *te) {
+                    out.edited = true;
+                } else if te.cursor < chars.len() {
+                    chars.remove(te.cursor);
+                    out.edited = true;
+                }
+            }
+            Key::Enter if multiline => {
+                if insert_text(&mut *chars, &mut *te, "\n", true) {
+                    out.edited = true;
+                }
+            }
+            Key::Enter => {
+                // What was typed after Enter is no longer for this field.
+                te.anchor = te.cursor;
+                out.submitted = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if out.edited {
+        te.blink_time = 0.0;
+    }
+    out
 }
 
 /// Computes `(start_char_idx, end_char_idx)` ranges for each `\n`-delimited line in `chars`.
@@ -96,19 +279,28 @@ fn char_to_line_col(lines: &[(usize, usize)], char_idx: usize) -> (usize, usize)
 }
 
 impl<'a> Ui<'a> {
+    /// The caret position in `slice` closest to `rel_x`.
     fn hit_char_in_slice(&self, slice: &[char], rel_x: f32, font_size: f32) -> usize {
-        let mut best = slice.len();
-        let mut best_dist = f32::INFINITY;
-        for i in 0..=slice.len() {
-            let prefix: String = slice[..i].iter().collect();
-            let w = self.measure_text_width(&prefix, font_size);
-            let d = (w - rel_x).abs();
-            if d < best_dist {
-                best_dist = d;
-                best = i;
+        let width_of = |n: usize| -> f32 {
+            let prefix: String = slice[..n].iter().collect();
+            self.measure_text_width(&prefix, font_size)
+        };
+        // The first prefix at least `rel_x` wide.
+        let mut lo = 0usize;
+        let mut hi = slice.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if width_of(mid) < rel_x {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
-        best
+        if lo > 0 && rel_x - width_of(lo - 1) <= (width_of(lo) - rel_x).abs() {
+            lo - 1
+        } else {
+            lo
+        }
     }
 
     /// Single-line editable UTF-8 text field with focus ring, horizontal scroll, mouse drag &
@@ -178,121 +370,12 @@ impl<'a> Ui<'a> {
             let mut cur_chars: Vec<char> = text.chars().collect();
             te.cursor = te.cursor.min(cur_chars.len());
             te.anchor = te.anchor.min(cur_chars.len());
-            let mut edited = false;
-            let shift = self.input.modifiers.shift;
-            let cmd = self.input.modifiers.command();
-
-            if !composing {
-                if cmd && self.input.key_pressed(Key::A) {
-                    te.anchor = 0;
-                    te.cursor = cur_chars.len();
-                    te.blink_time = 0.0;
-                }
-                if cmd && self.input.key_pressed(Key::C) {
-                    self.input.clipboard_output = Some(selected_string(&cur_chars, &te));
-                }
-                if cmd && self.input.key_pressed(Key::X) {
-                    self.input.clipboard_output = Some(selected_string(&cur_chars, &te));
-                    if te.has_selection() {
-                        edited = delete_selection(&mut cur_chars, &mut te);
-                    } else if !cur_chars.is_empty() {
-                        cur_chars.clear();
-                        te.cursor = 0;
-                        te.anchor = 0;
-                        edited = true;
-                    }
-                }
-                if cmd && self.input.key_pressed(Key::V) && !self.input.clipboard_text.is_empty() {
-                    let _ = delete_selection(&mut cur_chars, &mut te);
-                    for ch in self.input.clipboard_text.chars() {
-                        if !ch.is_control() {
-                            cur_chars.insert(te.cursor, ch);
-                            te.cursor += 1;
-                            edited = true;
-                        }
-                    }
-                    te.anchor = te.cursor;
-                }
-                if self.input.key_pressed(Key::ArrowLeft) {
-                    if !shift && te.has_selection() {
-                        let (a, _) = te.selection_range();
-                        te.cursor = a;
-                        te.anchor = a;
-                    } else if te.cursor > 0 {
-                        te.cursor -= 1;
-                        if !shift {
-                            te.anchor = te.cursor;
-                        }
-                    }
-                    te.blink_time = 0.0;
-                }
-                if self.input.key_pressed(Key::ArrowRight) {
-                    if !shift && te.has_selection() {
-                        let (_, b) = te.selection_range();
-                        te.cursor = b;
-                        te.anchor = b;
-                    } else if te.cursor < cur_chars.len() {
-                        te.cursor += 1;
-                        if !shift {
-                            te.anchor = te.cursor;
-                        }
-                    }
-                    te.blink_time = 0.0;
-                }
-                if self.input.key_pressed(Key::Home) {
-                    te.cursor = 0;
-                    if !shift {
-                        te.anchor = 0;
-                    }
-                    te.blink_time = 0.0;
-                }
-                if self.input.key_pressed(Key::End) {
-                    te.cursor = cur_chars.len();
-                    if !shift {
-                        te.anchor = te.cursor;
-                    }
-                    te.blink_time = 0.0;
-                }
-                if self.input.key_pressed(Key::Backspace) {
-                    if delete_selection(&mut cur_chars, &mut te) {
-                        edited = true;
-                    } else if te.cursor > 0 {
-                        te.cursor -= 1;
-                        te.anchor = te.cursor;
-                        cur_chars.remove(te.cursor);
-                        edited = true;
-                    }
-                }
-                if self.input.key_pressed(Key::Delete) {
-                    if delete_selection(&mut cur_chars, &mut te) {
-                        edited = true;
-                    } else if te.cursor < cur_chars.len() {
-                        cur_chars.remove(te.cursor);
-                        edited = true;
-                    }
-                }
-                if self.input.key_pressed(Key::Enter) {
-                    self.memory.focused = None;
-                    te.anchor = te.cursor;
-                }
+            let typed = apply_typing(&mut *self.input, &mut cur_chars, &mut te, false, composing);
+            if typed.submitted {
+                self.memory.focused = None;
             }
-
-            if !cmd && !self.input.text_input.is_empty() {
-                let _ = delete_selection(&mut cur_chars, &mut te);
-                let incoming = self.input.text_input.clone();
-                for ch in incoming.chars() {
-                    if !ch.is_control() {
-                        cur_chars.insert(te.cursor, ch);
-                        te.cursor += 1;
-                        edited = true;
-                    }
-                }
-                te.anchor = te.cursor;
-            }
-
-            if edited {
+            if typed.edited {
                 *text = cur_chars.into_iter().collect();
-                te.blink_time = 0.0;
                 resp.changed = true;
             }
         }
@@ -446,11 +529,7 @@ impl<'a> Ui<'a> {
         let max_scroll = (content_h - view_h).max(0.0);
 
         let mpos = self.input.mouse_pos;
-        if !st.disabled
-            && !self.is_blocked_at(mpos)
-            && rect.contains(mpos)
-            && self.input.scroll_delta.y.abs() > 0.01
-        {
+        if !st.disabled && self.takes_wheel(tid, rect, te.scroll_y, max_scroll) {
             te.scroll_y = (te.scroll_y - self.input.scroll_delta.y).clamp(0.0, max_scroll);
         }
 
@@ -504,156 +583,9 @@ impl<'a> Ui<'a> {
             let mut cur_chars: Vec<char> = text.chars().collect();
             te.cursor = te.cursor.min(cur_chars.len());
             te.anchor = te.anchor.min(cur_chars.len());
-            let mut edited = false;
-            let shift = self.input.modifiers.shift;
-            let cmd = self.input.modifiers.command();
-
-            if !composing {
-                if cmd && self.input.key_pressed(Key::A) {
-                    te.anchor = 0;
-                    te.cursor = cur_chars.len();
-                    te.blink_time = 0.0;
-                }
-                if cmd && self.input.key_pressed(Key::C) {
-                    self.input.clipboard_output = Some(selected_string(&cur_chars, &te));
-                }
-                if cmd && self.input.key_pressed(Key::X) {
-                    self.input.clipboard_output = Some(selected_string(&cur_chars, &te));
-                    if te.has_selection() {
-                        edited = delete_selection(&mut cur_chars, &mut te);
-                    } else if !cur_chars.is_empty() {
-                        cur_chars.clear();
-                        te.cursor = 0;
-                        te.anchor = 0;
-                        edited = true;
-                    }
-                }
-                if cmd && self.input.key_pressed(Key::V) && !self.input.clipboard_text.is_empty() {
-                    let _ = delete_selection(&mut cur_chars, &mut te);
-                    for ch in self.input.clipboard_text.chars() {
-                        if ch == '\n' || !ch.is_control() {
-                            cur_chars.insert(te.cursor, ch);
-                            te.cursor += 1;
-                            edited = true;
-                        }
-                    }
-                    te.anchor = te.cursor;
-                }
-                if self.input.key_pressed(Key::ArrowLeft) {
-                    if !shift && te.has_selection() {
-                        let (a, _) = te.selection_range();
-                        te.cursor = a;
-                        te.anchor = a;
-                    } else if te.cursor > 0 {
-                        te.cursor -= 1;
-                        if !shift {
-                            te.anchor = te.cursor;
-                        }
-                    }
-                    te.blink_time = 0.0;
-                }
-                if self.input.key_pressed(Key::ArrowRight) {
-                    if !shift && te.has_selection() {
-                        let (_, b) = te.selection_range();
-                        te.cursor = b;
-                        te.anchor = b;
-                    } else if te.cursor < cur_chars.len() {
-                        te.cursor += 1;
-                        if !shift {
-                            te.anchor = te.cursor;
-                        }
-                    }
-                    te.blink_time = 0.0;
-                }
-                if self.input.key_pressed(Key::ArrowUp) {
-                    let cur_lines = split_line_ranges(&cur_chars);
-                    let (li, col) = char_to_line_col(&cur_lines, te.cursor);
-                    if li > 0 {
-                        let (ps, pe) = cur_lines[li - 1];
-                        te.cursor = ps + col.min(pe - ps);
-                    } else {
-                        te.cursor = 0;
-                    }
-                    if !shift {
-                        te.anchor = te.cursor;
-                    }
-                    te.blink_time = 0.0;
-                }
-                if self.input.key_pressed(Key::ArrowDown) {
-                    let cur_lines = split_line_ranges(&cur_chars);
-                    let (li, col) = char_to_line_col(&cur_lines, te.cursor);
-                    if li + 1 < cur_lines.len() {
-                        let (ns, ne) = cur_lines[li + 1];
-                        te.cursor = ns + col.min(ne - ns);
-                    } else {
-                        te.cursor = cur_chars.len();
-                    }
-                    if !shift {
-                        te.anchor = te.cursor;
-                    }
-                    te.blink_time = 0.0;
-                }
-                if self.input.key_pressed(Key::Home) {
-                    let cur_lines = split_line_ranges(&cur_chars);
-                    let (li, _) = char_to_line_col(&cur_lines, te.cursor);
-                    te.cursor = cur_lines[li].0;
-                    if !shift {
-                        te.anchor = te.cursor;
-                    }
-                    te.blink_time = 0.0;
-                }
-                if self.input.key_pressed(Key::End) {
-                    let cur_lines = split_line_ranges(&cur_chars);
-                    let (li, _) = char_to_line_col(&cur_lines, te.cursor);
-                    te.cursor = cur_lines[li].1;
-                    if !shift {
-                        te.anchor = te.cursor;
-                    }
-                    te.blink_time = 0.0;
-                }
-                if self.input.key_pressed(Key::Backspace) {
-                    if delete_selection(&mut cur_chars, &mut te) {
-                        edited = true;
-                    } else if te.cursor > 0 {
-                        te.cursor -= 1;
-                        te.anchor = te.cursor;
-                        cur_chars.remove(te.cursor);
-                        edited = true;
-                    }
-                }
-                if self.input.key_pressed(Key::Delete) {
-                    if delete_selection(&mut cur_chars, &mut te) {
-                        edited = true;
-                    } else if te.cursor < cur_chars.len() {
-                        cur_chars.remove(te.cursor);
-                        edited = true;
-                    }
-                }
-                if self.input.key_pressed(Key::Enter) {
-                    let _ = delete_selection(&mut cur_chars, &mut te);
-                    cur_chars.insert(te.cursor, '\n');
-                    te.cursor += 1;
-                    te.anchor = te.cursor;
-                    edited = true;
-                }
-            }
-
-            if !cmd && !self.input.text_input.is_empty() {
-                let _ = delete_selection(&mut cur_chars, &mut te);
-                let incoming = self.input.text_input.clone();
-                for ch in incoming.chars() {
-                    if ch == '\n' || !ch.is_control() {
-                        cur_chars.insert(te.cursor, ch);
-                        te.cursor += 1;
-                        edited = true;
-                    }
-                }
-                te.anchor = te.cursor;
-            }
-
-            if edited {
+            let typed = apply_typing(&mut *self.input, &mut cur_chars, &mut te, true, composing);
+            if typed.edited {
                 *text = cur_chars.into_iter().collect();
-                te.blink_time = 0.0;
                 resp.changed = true;
             }
         }
@@ -663,7 +595,8 @@ impl<'a> Ui<'a> {
         let (caret_line, caret_col) =
             char_to_line_col(&final_lines, te.cursor.min(final_chars.len()));
         let new_max_scroll = ((final_lines.len() as f32) * line_h - view_h).max(0.0);
-        if focused {
+        // Only a caret that moved is brought into view: the wheel may leave it behind.
+        if focused && (composing || resp.changed || te.shown_cursor != Some(te.cursor)) {
             let caret_top = (caret_line as f32) * line_h;
             let caret_bot = caret_top + line_h;
             if caret_top < te.scroll_y {
@@ -672,9 +605,11 @@ impl<'a> Ui<'a> {
                 te.scroll_y = caret_bot - view_h;
             }
         }
+        te.shown_cursor = if focused { Some(te.cursor) } else { None };
         te.scroll_y = te.scroll_y.clamp(0.0, new_max_scroll);
         let scroll_y = te.scroll_y;
         self.memory.set_state(tid, te.clone());
+        self.add_wheel_region(tid, rect, scroll_y, new_max_scroll);
 
         let preedit_owned = ime_preedit.unwrap_or_default();
         if focused {

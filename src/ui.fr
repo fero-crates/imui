@@ -20,7 +20,7 @@ use crate::{
     id::WidgetId,
     input::{CursorIcon, InputState},
     layout_bridge::{ClipEntry, Direction, LayoutFrame, NodeMeta, ScopeKind},
-    memory::Memory,
+    memory::{Memory, WheelRegion},
     painter::StylePainter,
     theme::{Easing, Theme, WidgetState},
     tooltip::TooltipOptions,
@@ -72,6 +72,11 @@ pub struct Ui<'a> {
     pub(crate) tooltip_options: TooltipOptions,
     pub(crate) tab_navigated: bool,
     pub(crate) focused_child_rect: Option<Rect>,
+}
+
+/// Whether a position leaves room to scroll up and down.
+fn has_scroll_room(scroll_y: f32, max_scroll: f32) -> (bool, bool) {
+    (scroll_y > 0.5, scroll_y < max_scroll - 0.5)
 }
 
 impl<'a> Ui<'a> {
@@ -859,6 +864,64 @@ impl<'a> Ui<'a> {
                 false
             }
         }
+    }
+
+    /// Whether this frame's mouse wheel goes to the scrollable widget `id`, shown at `rect`.
+    ///
+    /// Of nested widgets the innermost one that can still scroll that way takes it. If none can,
+    /// it goes to the outermost.
+    pub(crate) fn takes_wheel(
+        &self,
+        id: WidgetId,
+        rect: Rect,
+        scroll_y: f32,
+        max_scroll: f32,
+    ) -> bool {
+        let dy = self.input.scroll_delta.y;
+        if dy.abs() <= 0.01 || !self.is_enabled() || !self.is_hovered_rect(rect) {
+            return false;
+        }
+        let mpos = self.input.mouse_pos;
+        let layer = (self.current_window_id, self.in_modal);
+        let mut outermost = None;
+        for region in self.memory.prev_wheel_regions.iter() {
+            if region.layer != layer || !region.rect.contains(mpos) {
+                continue;
+            }
+            let has_room = if region.id == id {
+                has_scroll_room(scroll_y, max_scroll)
+            } else {
+                region.room
+            };
+            if (dy > 0.0 && has_room.0) || (dy < 0.0 && has_room.1) {
+                return region.id == id;
+            }
+            outermost = Some(region.id);
+        }
+        // Not known from the last frame: the widget is new.
+        outermost.map_or(true, |o| o == id)
+    }
+
+    /// Records a scrollable widget for the next frame's [`Ui::takes_wheel`]. Call it after the
+    /// content was built, so that inner widgets come first.
+    pub(crate) fn add_wheel_region(
+        &mut self,
+        id: WidgetId,
+        rect: Rect,
+        scroll_y: f32,
+        max_scroll: f32,
+    ) {
+        if max_scroll <= 1.0 || !self.is_enabled() {
+            return;
+        }
+        let visible = rect.intersect(self.cur_layout().clip);
+        let layer = (self.current_window_id, self.in_modal);
+        self.memory.wheel_regions.push(WheelRegion {
+            id,
+            layer,
+            rect: visible,
+            room: has_scroll_room(scroll_y, max_scroll),
+        });
     }
 
     pub(crate) fn is_hovered_rect(&self, rect: Rect) -> bool {

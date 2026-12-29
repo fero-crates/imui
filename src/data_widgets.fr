@@ -91,11 +91,7 @@ impl<'a> Ui<'a> {
         let mut scroll_y = prev_scroll_y;
 
         let mpos = self.input.mouse_pos;
-        if self.is_enabled()
-            && !self.is_blocked_at(mpos)
-            && rect.contains(mpos)
-            && self.input.scroll_delta.y.abs() > 0.01
-        {
+        if self.takes_wheel(vid, rect, scroll_y, max_scroll) {
             scroll_y = (scroll_y - self.input.scroll_delta.y).clamp(0.0, max_scroll);
         }
 
@@ -212,6 +208,7 @@ impl<'a> Ui<'a> {
                 }
             });
         }
+        self.add_wheel_region(vid, rect, scroll_y, max_scroll);
         self.memory.set_float(scroll_key, scroll_y);
     }
 
@@ -359,11 +356,7 @@ impl<'a> Ui<'a> {
         let mut scroll_y = prev_scroll_y;
 
         let mpos = self.input.mouse_pos;
-        if self.is_enabled()
-            && !self.is_blocked_at(mpos)
-            && body_rect.contains(mpos)
-            && self.input.scroll_delta.y.abs() > 0.01
-        {
+        if self.takes_wheel(tid, body_rect, scroll_y, max_scroll) {
             scroll_y = (scroll_y - self.input.scroll_delta.y).clamp(0.0, max_scroll);
         }
 
@@ -533,6 +526,7 @@ impl<'a> Ui<'a> {
             ctx.canvas
                 .stroke_round_rect(r, rad, Paint::Solid(border_col), 1.0);
         });
+        self.add_wheel_region(tid, body_rect, scroll_y, max_scroll);
         self.memory.set_float(scroll_key, scroll_y);
     }
 

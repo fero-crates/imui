@@ -1,16 +1,20 @@
 //! Built-in display widgets, interactive controls, overlays, and custom canvas escape hatches.
 
+use std::rc::Rc;
+
 use canvas::{Canvas, Color, ImageId, Paint, Rect, TextAlign, TextBaseline};
-use layout::{Size as LayoutSize, Style as LayoutStyle, auto, pct};
+use layout::{NodeId, Size as LayoutSize, Style as LayoutStyle, auto, pct};
 use math::Vec2;
 
 use crate::{
     context::Response,
+    draw::OverlayCtx,
+    id::WidgetId,
     input::{CursorIcon, Key},
     layout_bridge::{Direction, NodeMeta, wrap_text_lines},
     painter::StylePainter,
     rich::{RichPaintStyle, RichSegment, RichTextLayout, RichTextResponse, layout_rich_text},
-    theme::ButtonKind,
+    theme::{ButtonKind, Theme, WidgetState},
     ui::Ui,
 };
 
@@ -944,11 +948,9 @@ impl<'a> Ui<'a> {
         };
         if bar_focused {
             let n = labels.len();
-            if self.input.key_pressed(Key::ArrowRight) {
-                *active = (*active + 1) % n;
-                out.changed = true;
-            } else if self.input.key_pressed(Key::ArrowLeft) {
-                *active = (*active + n - 1) % n;
+            let steps = self.arrow_steps() as i64;
+            if steps != 0 {
+                *active = ((*active as i64) + steps).rem_euclid(n as i64) as usize;
                 out.changed = true;
             }
         }
@@ -998,49 +1000,99 @@ impl<'a> Ui<'a> {
         out
     }
 
-    /// Horizontal floating-point slider clamping `value` in `[min, max]`.
+    /// Horizontal floating-point slider clamping `value` in `[min, max]`. If `max` is below
+    /// `min`, the only value is `min`.
     pub fn slider(&mut self, label: &str, value: &mut f32, min: f32, max: f32) -> Response {
-        let sid = self.current_id().child("sld").child(label);
-        let theme = self.theme_rc();
-        let avail = self.available_rect();
-        let style = self.full_width_leaf_style(36.0);
-        let (node, rect) = self.alloc_leaf_widget(Some(sid), style, avail.width, 36.0);
-        let (mut resp, st) = self.interact_rect(sid, rect, CursorIcon::ResizeH);
-        if !st.disabled {
-            self.register_focusable(sid);
-        }
-
-        let span = (max - min).max(1e-6);
-        if resp.active && self.input.left_down {
-            let inset = 8.0f32;
-            let track_w = (rect.width - inset * 2.0).max(1.0);
-            let t = ((self.input.mouse_pos.x - (rect.x + inset)) / track_w).clamp(0.0, 1.0);
-            let next = min + t * span;
-            if (next - *value).abs() > 1e-6 {
-                *value = next;
-                resp.changed = true;
-            }
-        } else if !st.disabled && resp.focused {
+        let max = if max >= min { max } else { min };
+        let span = max - min;
+        let mut track = self.slider_track(label);
+        let mut next = *value;
+        if let Some(t) = track.drag_to {
+            next = min + (t as f32) * span;
+        } else if track.steps != 0 {
             let step = span
                 * if self.input.modifiers.shift {
                     0.01
                 } else {
                     0.05
                 };
-            if self.input.key_pressed(Key::ArrowLeft) {
-                *value = (*value - step).clamp(min, max);
-                resp.changed = true;
-            } else if self.input.key_pressed(Key::ArrowRight) {
-                *value = (*value + step).clamp(min, max);
-                resp.changed = true;
+            next += (track.steps as f32) * step;
+        }
+        next = clamp_value(next, min, max);
+        if (track.drag_to.is_some() || track.steps != 0) && next != *value {
+            track.resp.changed = true;
+        }
+        *value = next;
+        let frac = if span > 0.0 { (next - min) / span } else { 0.0 };
+        let resp = track.resp;
+        self.paint_slider_track(track, frac, label, format_num(next));
+        resp
+    }
+
+    /// Horizontal integer slider clamping `value` in `[min, max]`. If `max` is below `min`, the
+    /// only value is `min`.
+    pub fn slider_int(&mut self, label: &str, value: &mut i32, min: i32, max: i32) -> Response {
+        let max = max.max(min);
+        // `f64` holds every `i32`: `f32` would round values from 2^24 on.
+        let span = (max as f64) - (min as f64);
+        let mut track = self.slider_track(label);
+        let mut next = *value;
+        if let Some(t) = track.drag_to {
+            next = ((min as f64) + t * span).round() as i32;
+        } else {
+            next = next.saturating_add(track.steps);
+        }
+        next = next.clamp(min, max);
+        if next != *value {
+            *value = next;
+            track.resp.changed = true;
+        }
+        let frac = if span > 0.0 {
+            (((next as f64) - (min as f64)) / span) as f32
+        } else {
+            0.0
+        };
+        let resp = track.resp;
+        self.paint_slider_track(track, frac, label, next.to_string());
+        resp
+    }
+
+    /// Allocates a slider and reads what the user does with it.
+    fn slider_track(&mut self, label: &str) -> SliderTrack {
+        let sid = self.current_id().child("sld").child(label);
+        let avail = self.available_rect();
+        let style = self.full_width_leaf_style(36.0);
+        let (node, rect) = self.alloc_leaf_widget(Some(sid), style, avail.width, 36.0);
+        let (resp, st) = self.interact_rect(sid, rect, CursorIcon::ResizeH);
+        let mut drag_to = None;
+        let mut steps = 0;
+        if !st.disabled {
+            self.register_focusable(sid);
+            if resp.active && self.input.left_down {
+                let inset = 8.0f32;
+                let track_w = (rect.width - inset * 2.0).max(1.0);
+                let t = (self.input.mouse_pos.x - (rect.x + inset)) / track_w;
+                drag_to = Some(t.clamp(0.0, 1.0) as f64);
+            } else if resp.focused {
+                steps = self.arrow_steps();
             }
         }
-        *value = value.clamp(min, max);
-        let frac = (*value - min) / span;
-        let val_str = format_num(*value);
+        SliderTrack {
+            node,
+            rect,
+            resp,
+            st,
+            drag_to,
+            steps,
+        }
+    }
+
+    fn paint_slider_track(&mut self, track: SliderTrack, frac: f32, label: &str, val_str: String) {
+        let theme = self.theme_rc();
         let label_owned = label.to_string();
-        let focus_ring = self.record_focus_ring(rect, st.focused);
-        self.paint_node(node, move |ctx, r| {
+        let st = track.st;
+        let focus_ring = self.record_focus_ring(track.rect, st.focused);
+        self.paint_node(track.node, move |ctx, r| {
             ctx.painter
                 .paint_slider(ctx.canvas, r, frac, (&label_owned, &val_str), st, &theme);
             if focus_ring {
@@ -1048,31 +1100,17 @@ impl<'a> Ui<'a> {
                     .paint_focus_ring(ctx.canvas, r, theme.metrics.corner_radius, &theme);
             }
         });
-        resp
     }
 
-    /// Horizontal integer slider clamping `value` in `[min, max]`.
-    pub fn slider_int(&mut self, label: &str, value: &mut i32, min: i32, max: i32) -> Response {
-        let sid = self.current_id().child("sld").child(label);
-        let was_focused = self.memory.focused == Some(sid);
-        let mut f = *value as f32;
-        let mut resp = self.slider(label, &mut f, min as f32, max as f32);
-        let mut next = if was_focused && !resp.active && self.input.key_pressed(Key::ArrowLeft) {
-            (*value - 1).clamp(min, max)
-        } else if was_focused && !resp.active && self.input.key_pressed(Key::ArrowRight) {
-            (*value + 1).clamp(min, max)
-        } else {
-            (f.round() as i32).clamp(min, max)
-        };
-        next = next.clamp(min, max);
-        if next != *value {
-            *value = next;
-            resp.changed = true;
-        }
-        resp
+    /// Presses of the right arrow key minus those of the left one in this frame.
+    fn arrow_steps(&self) -> i32 {
+        let right = self.input.key_press_count(Key::ArrowRight) as i32;
+        let left = self.input.key_press_count(Key::ArrowLeft) as i32;
+        right - left
     }
 
-    /// Compact horizontal drag-to-scrub numeric inspector box (`speed` units per pixel dragged).
+    /// Compact horizontal drag-to-scrub numeric inspector box (`speed` units per pixel dragged),
+    /// keeping changes in `[min, max]`. If `max` is below `min`, the only value is `min`.
     pub fn drag_value(
         &mut self,
         label: &str,
@@ -1100,19 +1138,18 @@ impl<'a> Ui<'a> {
             && self.input.mouse_delta.x.abs() > 0.01
         {
             let mult = if self.input.modifiers.shift { 0.2 } else { 1.0 };
-            let next = (*value + self.input.mouse_delta.x * speed * mult).clamp(min, max);
-            if (next - *value).abs() > 1e-6 {
+            let next = clamp_value(*value + self.input.mouse_delta.x * speed * mult, min, max);
+            if next != *value {
                 *value = next;
                 resp.changed = true;
             }
         } else if !st.disabled && resp.focused {
+            let steps = self.arrow_steps();
             let step = speed * if self.input.modifiers.shift { 1.0 } else { 5.0 };
-            if self.input.key_pressed(Key::ArrowLeft) {
-                *value = (*value - step).clamp(min, max);
-                resp.changed = true;
-            } else if self.input.key_pressed(Key::ArrowRight) {
-                *value = (*value + step).clamp(min, max);
-                resp.changed = true;
+            if steps != 0 {
+                let next = clamp_value(*value + (steps as f32) * step, min, max);
+                resp.changed = next != *value;
+                *value = next;
             }
         }
 
@@ -1289,12 +1326,14 @@ impl<'a> Ui<'a> {
             if resp.focused {
                 if self.input.key_pressed(Key::Enter) || self.input.key_pressed(Key::Space) {
                     resp.clicked = true;
-                } else if !options.is_empty() && self.input.key_pressed(Key::ArrowDown) {
-                    *selected = (*selected + 1) % options.len();
-                    changed = true;
-                } else if !options.is_empty() && self.input.key_pressed(Key::ArrowUp) {
-                    *selected = (*selected + options.len() - 1) % options.len();
-                    changed = true;
+                } else if !options.is_empty() {
+                    let down = self.input.key_press_count(Key::ArrowDown) as i64;
+                    let up = self.input.key_press_count(Key::ArrowUp) as i64;
+                    if down != up {
+                        let next = (*selected as i64) + down - up;
+                        *selected = next.rem_euclid(options.len() as i64) as usize;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -1338,49 +1377,41 @@ impl<'a> Ui<'a> {
                 owned.push(opt.to_string());
             }
             let cur_sel = *selected;
+            let opened_now = is_open && resp.clicked;
             self.push_overlay(move |ov| {
                 let anchor = ov.rect(node);
                 let row_h = theme.metrics.row_height - 2.0;
-                let pad = 4.0f32;
-                let h = (owned.len() as f32) * row_h + pad * 2.0;
-                let mut y = anchor.bottom() + 4.0;
-                if y + h > ov.viewport.y - 6.0 {
-                    y = (anchor.y - h - 4.0).max(6.0);
-                }
-                let pop = Rect::new(anchor.x, y, anchor.width, h);
-                let mpos = ov.input.mouse_pos;
-                let mut hovered_idx: Option<usize> = None;
-
-                if is_open {
-                    ov.register_popup_rect(pop);
-                    for i in 0..owned.len() {
-                        let r = Rect::new(
-                            pop.x + pad,
-                            pop.y + pad + (i as f32) * row_h,
-                            pop.width - pad * 2.0,
-                            row_h,
-                        );
-                        if r.contains(mpos) {
-                            hovered_idx = Some(i);
-                            *ov.cursor = CursorIcon::Pointer;
-                            if ov.input.left_released {
-                                ov.memory.set_state(sel_key, i);
-                                ov.memory.open_popup = None;
-                            }
-                        }
-                    }
-                    if ov.input.left_pressed && !pop.contains(mpos) && !anchor.contains(mpos) {
-                        ov.memory.open_popup = None;
-                    }
-                }
-
-                ov.painter.paint_combo_popup(
-                    ov.canvas,
-                    pop,
-                    &owned,
-                    (cur_sel, hovered_idx),
-                    open_t,
-                    &theme,
+                let h = (owned.len() as f32) * row_h + POPUP_PAD * 2.0;
+                let below_y = anchor.bottom() + 4.0;
+                let below = ov.viewport.y - POPUP_MARGIN - below_y;
+                let above = anchor.y - 4.0 - POPUP_MARGIN;
+                let (y, h) = if h <= below {
+                    (below_y, h)
+                } else if h <= above {
+                    (anchor.y - h - 4.0, h)
+                } else if below.max(above) < row_h * 3.0 {
+                    // No room on either side: use the whole height, over the box itself.
+                    let h = h.min(ov.viewport.y - POPUP_MARGIN * 2.0);
+                    (POPUP_MARGIN, h)
+                } else if below >= above {
+                    (below_y, below)
+                } else {
+                    let h = popup_height(above, row_h);
+                    (anchor.y - h - 4.0, h)
+                };
+                show_popup_list(
+                    &mut *ov,
+                    PopupList {
+                        id: cid,
+                        bounds: Rect::new(anchor.x, y, anchor.width, h),
+                        anchor: Some(anchor),
+                        items: owned,
+                        selected: cur_sel,
+                        is_open,
+                        opened_now,
+                        open_t,
+                        theme,
+                    },
                 );
             });
         }
@@ -1397,7 +1428,8 @@ impl<'a> Ui<'a> {
         let sel_key = cid.child("__sel");
         let pos_key = cid.child("__pos");
         let picked = self.memory.take_state::<usize>(sel_key);
-        if resp.right_clicked {
+        let opened_now = resp.right_clicked;
+        if opened_now {
             self.memory.open_popup = Some(cid);
             self.memory.set_state(pos_key, self.input.mouse_pos);
         }
@@ -1418,7 +1450,6 @@ impl<'a> Ui<'a> {
             }
             self.push_overlay(move |ov| {
                 let row_h = theme.metrics.row_height - 2.0;
-                let pad = 4.0f32;
                 let mut max_w = 136.0f32;
                 for it in owned.iter() {
                     let w =
@@ -1427,45 +1458,29 @@ impl<'a> Ui<'a> {
                         max_w = w;
                     }
                 }
-                let h = (owned.len() as f32) * row_h + pad * 2.0;
-                let mx = draw_pos
-                    .x
-                    .clamp(6.0, (ov.viewport.x - max_w - 6.0).max(6.0));
-                let my = draw_pos.y.clamp(6.0, (ov.viewport.y - h - 6.0).max(6.0));
-                let pop = Rect::new(mx, my, max_w, h);
-                let mpos = ov.input.mouse_pos;
-                let mut hovered_idx: Option<usize> = None;
-
-                if is_open {
-                    ov.register_popup_rect(pop);
-                    for i in 0..owned.len() {
-                        let r = Rect::new(
-                            pop.x + pad,
-                            pop.y + pad + (i as f32) * row_h,
-                            pop.width - pad * 2.0,
-                            row_h,
-                        );
-                        if r.contains(mpos) {
-                            hovered_idx = Some(i);
-                            *ov.cursor = CursorIcon::Pointer;
-                            if ov.input.left_released {
-                                ov.memory.set_state(sel_key, i);
-                                ov.memory.open_popup = None;
-                            }
-                        }
-                    }
-                    if ov.input.left_pressed && !pop.contains(mpos) {
-                        ov.memory.open_popup = None;
-                    }
-                }
-
-                ov.painter.paint_combo_popup(
-                    ov.canvas,
-                    pop,
-                    &owned,
-                    (usize::MAX, hovered_idx),
-                    open_t,
-                    &theme,
+                let h = ((owned.len() as f32) * row_h + POPUP_PAD * 2.0)
+                    .min(ov.viewport.y - POPUP_MARGIN * 2.0);
+                let mx = draw_pos.x.clamp(
+                    POPUP_MARGIN,
+                    (ov.viewport.x - max_w - POPUP_MARGIN).max(POPUP_MARGIN),
+                );
+                let my = draw_pos.y.clamp(
+                    POPUP_MARGIN,
+                    (ov.viewport.y - h - POPUP_MARGIN).max(POPUP_MARGIN),
+                );
+                show_popup_list(
+                    &mut *ov,
+                    PopupList {
+                        id: cid,
+                        bounds: Rect::new(mx, my, max_w, h),
+                        anchor: None,
+                        items: owned,
+                        selected: usize::MAX,
+                        is_open,
+                        opened_now,
+                        open_t,
+                        theme,
+                    },
                 );
             });
         }
@@ -1501,6 +1516,184 @@ impl<'a> Ui<'a> {
                     .paint_tooltip(ov.canvas, rect, &text_owned, &theme);
             });
         }
+    }
+}
+
+/// A slider allocated for this frame, with what the user did to it.
+struct SliderTrack {
+    node: NodeId,
+    rect: Rect,
+    resp: Response,
+    st: WidgetState,
+    /// Where the pointer drags the knob to, in `0.0..=1.0`.
+    drag_to: Option<f64>,
+    /// Steps made with the arrow keys.
+    steps: i32,
+}
+
+/// `v` in `[min, max]`; `min` if the range is empty.
+fn clamp_value(v: f32, min: f32, max: f32) -> f32 {
+    if min.is_nan() {
+        return v;
+    }
+    let max = if max >= min { max } else { min };
+    if v.is_nan() { 0.0 } else { v }.clamp(min, max)
+}
+
+/// Space between the border of a popup list and its rows.
+const POPUP_PAD: f32 = 4.0;
+/// Space kept between a popup list and the edges of the window.
+const POPUP_MARGIN: f32 = 6.0;
+
+/// The largest height up to `limit` that shows whole rows (at least one).
+fn popup_height(limit: f32, row_h: f32) -> f32 {
+    let rows = ((limit - POPUP_PAD * 2.0) / row_h).floor().max(1.0);
+    rows * row_h + POPUP_PAD * 2.0
+}
+
+/// An option list floating above everything else.
+struct PopupList {
+    id: WidgetId,
+    /// Where it is; rows that do not fit are reached by scrolling.
+    bounds: Rect,
+    /// The widget it belongs to: a press on it does not close the list here.
+    anchor: Option<Rect>,
+    items: Vec<String>,
+    selected: usize,
+    is_open: bool,
+    /// Opened by this frame's click, which must not pick a row as well.
+    opened_now: bool,
+    open_t: f32,
+    theme: Rc<Theme>,
+}
+
+/// Runs and paints a [`PopupList`]. A picked row is stored under `id.child("__sel")`.
+fn show_popup_list(ov: &mut OverlayCtx<'_>, list: PopupList) {
+    let row_h = list.theme.metrics.row_height - 2.0;
+    let count = list.items.len();
+    let full_h = (count as f32) * row_h + POPUP_PAD * 2.0;
+    let mut pop = list.bounds;
+    let rows = if full_h <= pop.height + 0.5 {
+        count
+    } else {
+        pop.height = popup_height(pop.height, row_h);
+        ((((pop.height - POPUP_PAD * 2.0) / row_h).round() as usize).max(1)).min(count)
+    };
+    let max_first = count - rows;
+    let scrolls = max_first > 0;
+    let mpos = ov.input.mouse_pos;
+
+    // The list scrolls by whole rows. `offset` is the first row, with the fraction the wheel
+    // has moved so far.
+    let offset_key = list.id.child("__first");
+    let shown_key = list.id.child("__shown");
+    let mut offset = ov.memory.get_float(offset_key, 0.0);
+    let has_selected = list.selected < count;
+    if list.is_open && has_selected {
+        let shown = if list.opened_now {
+            usize::MAX
+        } else {
+            ov.memory.get_state(shown_key, usize::MAX)
+        };
+        if shown != list.selected {
+            let sel = list.selected as f32;
+            if list.opened_now {
+                offset = sel - ((rows / 2) as f32);
+            } else if sel < offset.floor() {
+                offset = sel;
+            } else if sel >= offset.floor() + (rows as f32) {
+                offset = sel + 1.0 - (rows as f32);
+            }
+        }
+        ov.memory.set_state(shown_key, list.selected);
+    } else if list.opened_now {
+        offset = 0.0;
+    }
+
+    let sb_w = list.theme.metrics.scrollbar_width;
+    let bar = Rect::new(
+        pop.right() - sb_w - 3.0,
+        pop.y + POPUP_PAD,
+        sb_w,
+        pop.height - POPUP_PAD * 2.0,
+    );
+    let thumb_h = (bar.height * (rows as f32) / (count as f32)).max(18.0);
+    let travel = (bar.height - thumb_h).max(1.0);
+    let bar_key = list.id.child("__bar");
+    let mut on_bar = false;
+    if scrolls && list.is_open {
+        if pop.contains(mpos) {
+            offset -= ov.input.scroll_delta.y / row_h;
+        }
+        if ov.input.left_pressed {
+            let grabbed = pop.contains(mpos) && mpos.x >= bar.x - 3.0;
+            ov.memory.set_bool(bar_key, grabbed);
+        }
+        on_bar = ov.memory.get_bool(bar_key, false);
+        if on_bar && ov.input.left_down {
+            let t = ((mpos.y - bar.y - thumb_h * 0.5) / travel).clamp(0.0, 1.0);
+            offset = t * (max_first as f32);
+        }
+        if ov.input.left_released {
+            ov.memory.set_bool(bar_key, false);
+        }
+    }
+    offset = offset.clamp(0.0, max_first as f32);
+    ov.memory.set_float(offset_key, offset);
+    let first = (offset.round() as usize).min(max_first);
+
+    let mut hovered_row: Option<usize> = None;
+    if list.is_open {
+        ov.register_popup_rect(pop);
+        let over_bar = scrolls && mpos.x >= bar.x - 3.0;
+        if !on_bar && !over_bar {
+            for i in 0..rows {
+                let r = Rect::new(
+                    pop.x + POPUP_PAD,
+                    pop.y + POPUP_PAD + (i as f32) * row_h,
+                    pop.width - POPUP_PAD * 2.0,
+                    row_h,
+                );
+                if r.contains(mpos) {
+                    hovered_row = Some(i);
+                    *ov.cursor = CursorIcon::Pointer;
+                    if ov.input.left_released && !list.opened_now {
+                        ov.memory.set_state(list.id.child("__sel"), first + i);
+                        ov.memory.open_popup = None;
+                    }
+                }
+            }
+        }
+        let on_anchor = list.anchor.is_some_and(|a| a.contains(mpos));
+        if ov.input.left_pressed && !pop.contains(mpos) && !on_anchor {
+            ov.memory.open_popup = None;
+        }
+    }
+
+    let selected_row = if has_selected && list.selected >= first {
+        list.selected - first
+    } else {
+        usize::MAX
+    };
+    ov.painter.paint_combo_popup(
+        ov.canvas,
+        pop,
+        &list.items[first..first + rows],
+        (selected_row, hovered_row),
+        list.open_t,
+        &list.theme,
+    );
+    if scrolls && list.open_t > 0.9 {
+        let t = (first as f32) / (max_first as f32);
+        let thumb = Rect::new(bar.x, bar.y + t * travel, bar.width, thumb_h);
+        let st = WidgetState {
+            hovered: on_bar,
+            active: on_bar,
+            hover_t: 1.0,
+            ..WidgetState::default()
+        };
+        ov.painter
+            .paint_scrollbar(ov.canvas, bar, thumb, st, &list.theme);
     }
 }
 

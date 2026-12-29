@@ -1331,12 +1331,7 @@ impl<'a> Ui<'a> {
         }
 
         // Mouse-wheel inertial glide + gentle edge rubber-band bounce
-        if self.is_enabled()
-            && !blocked
-            && need_sb
-            && rect.contains(mpos)
-            && self.input.scroll_delta.y.abs() > 0.01
-        {
+        if need_sb && self.takes_wheel(sid, rect, phys.scroll_y, max_scroll) {
             let dy = -self.input.scroll_delta.y;
             let pushing_out =
                 (phys.scroll_y <= 0.0 && dy < 0.0) || (phys.scroll_y >= max_scroll && dy > 0.0);
@@ -1483,6 +1478,19 @@ impl<'a> Ui<'a> {
         }
         self.focused_child_rect = prev_focused_child;
         phys.scroll_y = scroll_y;
+        // A press belongs to one: a widget that is dragged itself (slider, text field, inner
+        // scrollbar), else the innermost scroll area.
+        if phys.pressing && !phys.dragging {
+            let owner = self.memory.drag_scroll_owner;
+            if self.memory.pointer_dragging || owner.is_some_and(|o| o != sid) {
+                phys.pressing = false;
+            } else {
+                self.memory.drag_scroll_owner = Some(sid);
+            }
+        }
+        if need_sb {
+            self.add_wheel_region(sid, rect, scroll_y, max_scroll);
+        }
         *self.memory.state_mut(phys_key, ScrollAreaPhys::default) = phys;
 
         self.paint_deferred_with_clip(parent_clip_id, move |ctx| {

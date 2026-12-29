@@ -680,6 +680,9 @@ pub trait StylePainter {
     /// `[0.0, 1.0]` driven by `theme.metrics.popup_anim_speed * theme.metrics.anim_speed`
     /// (snapping directly to `1.0` when either speed is `0.0`). Override this method to build
     /// custom dropdown animations (scale bounce, parchment unroll, cyber scanline, or instant).
+    ///
+    /// `items` holds the rows that are shown: a list too long for the window scrolls, and both
+    /// indices count from its first visible row (`usize::MAX` if the selected row is not visible).
     fn paint_combo_popup(
         &self,
         canvas: &mut Canvas,

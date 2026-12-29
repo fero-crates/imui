@@ -269,7 +269,10 @@ impl Context {
     /// (games should pause movement/hotkeys when this returns `true`).
     #[inline]
     pub fn wants_keyboard(&self) -> bool {
-        self.memory.focused.is_some()
+        // A widget that is no longer shown keeps its focus for when it returns, but takes no keys.
+        self.memory
+            .focused
+            .is_some_and(|id| self.memory.rects.contains_key(&id.0))
     }
 
     /// Returns the recommended [`CursorIcon`] for the pointer this frame.
@@ -363,7 +366,7 @@ impl Context {
             modifiers,
         } = *event
         {
-            if modifiers.ctrl || modifiers.meta {
+            if (modifiers.ctrl && !modifiers.alt) || modifiers.meta {
                 if let Ok(clip) = win.clipboard_get_text() {
                     self.input.clipboard_text = clip;
                 }
@@ -470,6 +473,7 @@ impl Context {
 
         if self.input.left_pressed {
             self.memory.keyboard_focus_visible = false;
+            self.memory.drag_scroll_owner = None;
         }
         let ime_composing = self
             .input
@@ -579,19 +583,20 @@ impl Context {
                 .memory
                 .focused
                 .and_then(|fid| list.iter().position(|&x| x == fid));
+            let steps = self.input.key_press_count(Key::Tab) % len;
             let next_idx = match cur_idx {
                 Some(i) => {
                     if self.input.modifiers.shift {
-                        (i + len - 1) % len
+                        (i + len - steps) % len
                     } else {
-                        (i + 1) % len
+                        (i + steps) % len
                     }
                 }
                 None => {
                     if self.input.modifiers.shift {
-                        len - 1
+                        (len - steps) % len
                     } else {
-                        0
+                        (steps + len - 1) % len
                     }
                 }
             };

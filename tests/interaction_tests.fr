@@ -1,0 +1,556 @@
+//! Typing, scrolling and dragging as a user does them: several events in one frame, nested
+//! scrollable widgets, lists taller than the window.
+
+use std::{cell::RefCell, rc::Rc, time::Instant};
+
+use canvas::Canvas;
+use imui::{RichRunKind, prelude::*};
+
+const DT: f32 = 1.0 / 60.0;
+
+fn click(ctx: &mut Context, x: f32, y: f32, mut frame: impl FnMut(&mut Context)) {
+    ctx.input_mut().set_mouse_pos(x, y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    frame(&mut *ctx);
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    frame(&mut *ctx);
+}
+
+fn one_field(ctx: &mut Context, text: &mut String) {
+    ctx.run(400.0, 300.0, DT, |ui| {
+        ui.text_input("f", "", text);
+    });
+}
+
+fn focused_field(text: &mut String) -> Context {
+    let mut ctx = Context::new();
+    one_field(&mut ctx, text);
+    click(&mut ctx, 390.0, 10.0, |c| one_field(c, text));
+    assert!(ctx.wants_keyboard());
+    ctx
+}
+
+#[test]
+fn altgr_types_and_is_no_shortcut() {
+    let mut text = String::from("me");
+    let mut ctx = focused_field(&mut text);
+    ctx.input_mut().modifiers = Modifiers {
+        ctrl: true,
+        alt: true,
+        ..Modifiers::default()
+    };
+    assert!(!ctx.input().modifiers.command());
+    ctx.input_mut().press_key(Key::A);
+    ctx.input_mut().push_text("@");
+    one_field(&mut ctx, &mut text);
+    assert_eq!(text, "me@");
+}
+
+#[test]
+fn keys_and_text_of_one_frame_apply_in_order() {
+    let mut text = String::new();
+    let mut ctx = focused_field(&mut text);
+    ctx.input_mut().push_text("abc");
+    ctx.input_mut().press_key(Key::Backspace);
+    ctx.input_mut().press_key(Key::Backspace);
+    ctx.input_mut().push_text("de");
+    ctx.input_mut().press_key(Key::ArrowLeft);
+    ctx.input_mut().press_key(Key::ArrowLeft);
+    ctx.input_mut().push_text("-");
+    one_field(&mut ctx, &mut text);
+    assert_eq!(text, "a-de");
+
+    // Text after Enter is not for this field any more.
+    ctx.input_mut().press_key(Key::End);
+    ctx.input_mut().push_text("!");
+    ctx.input_mut().press_key(Key::Enter);
+    ctx.input_mut().push_text("lost");
+    one_field(&mut ctx, &mut text);
+    assert_eq!(text, "a-de!");
+    assert!(!ctx.wants_keyboard());
+}
+
+#[test]
+fn keys_put_into_the_public_list_still_work() {
+    let mut text = String::from("ab");
+    let mut ctx = focused_field(&mut text);
+    ctx.input_mut().keys_pressed.push(Key::Backspace);
+    ctx.input_mut().text_input.push('c');
+    one_field(&mut ctx, &mut text);
+    assert_eq!(text, "ac");
+}
+
+#[test]
+fn cut_without_a_selection_keeps_the_text() {
+    let mut text = String::from("precious");
+    let mut ctx = focused_field(&mut text);
+    ctx.input_mut().modifiers.ctrl = true;
+    ctx.input_mut().press_key(Key::X);
+    one_field(&mut ctx, &mut text);
+    assert_eq!(text, "precious");
+    assert_eq!(ctx.input_mut().take_clipboard_output(), None);
+
+    ctx.input_mut().press_key(Key::A);
+    ctx.input_mut().press_key(Key::X);
+    one_field(&mut ctx, &mut text);
+    assert_eq!(text, "");
+    assert_eq!(
+        ctx.input_mut().take_clipboard_output().as_deref(),
+        Some("precious")
+    );
+}
+
+#[test]
+fn long_text_can_be_pasted_and_clicked() {
+    let mut text = String::from("z");
+    let mut ctx = focused_field(&mut text);
+    let start = Instant::now();
+    ctx.input_mut().press_key(Key::Home);
+    ctx.input_mut().modifiers.ctrl = true;
+    ctx.input_mut().clipboard_text = "a".repeat(200_000);
+    ctx.input_mut().press_key(Key::V);
+    one_field(&mut ctx, &mut text);
+    assert_eq!(text.len(), 200_001);
+    ctx.input_mut().modifiers.ctrl = false;
+    ctx.input_mut().press_key(Key::Home);
+    one_field(&mut ctx, &mut text);
+
+    // 0.54 of the font size is the estimated width of an `a`; the text starts at x = 9.
+    let step = 0.54 * ctx.theme().metrics.font_size;
+    click(&mut ctx, 9.0 + step * 20.2, 10.0, |c| {
+        one_field(c, &mut text);
+    });
+    ctx.input_mut().push_text("|");
+    one_field(&mut ctx, &mut text);
+    assert_eq!(text.find('|'), Some(20));
+    assert!(start.elapsed().as_secs() < 20);
+}
+
+fn one_area(ctx: &mut Context, text: &mut String) {
+    ctx.run(400.0, 300.0, DT, |ui| {
+        ui.text_area("t", "", text, 120.0);
+    });
+}
+
+#[test]
+fn the_wheel_can_leave_the_caret_behind() {
+    let mut text = (0..80)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut ctx = Context::new();
+    one_area(&mut ctx, &mut text);
+    click(&mut ctx, 200.0, 60.0, |c| one_area(c, &mut text));
+    ctx.input_mut().modifiers.ctrl = true;
+    ctx.input_mut().press_key(Key::A);
+    ctx.input_mut().press_key(Key::ArrowRight);
+    one_area(&mut ctx, &mut text);
+    ctx.input_mut().modifiers.ctrl = false;
+
+    // The caret is at the end; look at the start.
+    ctx.input_mut().add_scroll(0.0, 100_000.0);
+    for _ in 0..3 {
+        one_area(&mut ctx, &mut text);
+    }
+    click(&mut ctx, 200.0, 12.0, |c| one_area(c, &mut text));
+    ctx.input_mut().push_text("<");
+    one_area(&mut ctx, &mut text);
+    assert!(text.starts_with("0<\n"), "{}", &text[..20]);
+
+    // Typing brings the caret back into view.
+    ctx.input_mut().add_scroll(0.0, -100_000.0);
+    one_area(&mut ctx, &mut text);
+    ctx.input_mut().push_text(">");
+    one_area(&mut ctx, &mut text);
+    click(&mut ctx, 200.0, 12.0, |c| one_area(c, &mut text));
+    ctx.input_mut().push_text("!");
+    one_area(&mut ctx, &mut text);
+    assert!(text.starts_with("0<>!\n"), "{}", &text[..20]);
+}
+
+#[test]
+fn sliders_take_an_empty_range() {
+    let mut ctx = Context::new();
+    let (mut a, mut b, mut c, mut d) = (5.0f32, 5i32, 5.0f32, f32::NAN);
+    for i in 0..4 {
+        if i == 2 {
+            ctx.input_mut().set_mouse_pos(200.0, 10.0);
+            ctx.input_mut().mouse_down(MouseButton::Left);
+        }
+        ctx.run(400.0, 300.0, DT, |ui| {
+            ui.slider("a", &mut a, 0.0, -1.0);
+            ui.slider_int("b", &mut b, 0, -1);
+            ui.drag_value("c", &mut c, 1.0, 0.0, -1.0);
+            ui.slider("d", &mut d, 0.0, f32::NAN);
+        });
+    }
+    assert_eq!(a, 0.0);
+    assert_eq!(b, 0);
+    assert_eq!(c, 5.0);
+    assert_eq!(d, 0.0);
+}
+
+#[test]
+fn int_slider_is_exact() {
+    let mut ctx = Context::new();
+    let mut v = 16_777_217i32;
+    let mut frame = |ctx: &mut Context, v: &mut i32| {
+        let mut changed = false;
+        ctx.run(400.0, 300.0, DT, |ui| {
+            changed = ui.slider_int("i", v, i32::MIN, i32::MAX).changed;
+        });
+        changed
+    };
+    assert!(!frame(&mut ctx, &mut v));
+    assert_eq!(v, 16_777_217);
+
+    ctx.input_mut().set_mouse_pos(398.0, 20.0);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    assert!(frame(&mut ctx, &mut v));
+    assert_eq!(v, i32::MAX);
+    ctx.input_mut().set_mouse_pos(1.0, 20.0);
+    assert!(frame(&mut ctx, &mut v));
+    assert_eq!(v, i32::MIN);
+}
+
+#[test]
+fn held_arrow_keys_count_every_repeat() {
+    let mut ctx = Context::new();
+    let mut v = 5i32;
+    let mut frame = |ctx: &mut Context, v: &mut i32| {
+        ctx.run(400.0, 300.0, DT, |ui| {
+            ui.slider_int("i", v, 0, 100);
+        });
+    };
+    frame(&mut ctx, &mut v);
+    ctx.input_mut().press_key(Key::Tab);
+    frame(&mut ctx, &mut v);
+    for _ in 0..4 {
+        ctx.input_mut().press_key(Key::ArrowRight);
+    }
+    ctx.input_mut().press_key(Key::ArrowLeft);
+    assert_eq!(ctx.input().key_press_count(Key::ArrowRight), 4);
+    frame(&mut ctx, &mut v);
+    assert_eq!(v, 8);
+}
+
+/// An outer scroll area with a list in it, then a slider, a button and a filler.
+#[derive(Default)]
+struct Page {
+    outer_y: f32,
+    first_row: usize,
+    slider_y: f32,
+    button_y: f32,
+    value: f32,
+}
+
+fn page_frame(ctx: &mut Context, page: &mut Page) {
+    ctx.run(400.0, 300.0, DT, |ui| {
+        ui.scroll_area("outer", 300.0, |ui| {
+            page.outer_y = ui.label("top").rect.y;
+            page.first_row = usize::MAX;
+            ui.virtual_list("rows", 20, 20.0, 100.0, |ui, i| {
+                page.first_row = page.first_row.min(i);
+                ui.label("row");
+            });
+            page.slider_y = ui.slider("s", &mut page.value, 0.0, 1.0).rect.y;
+            page.button_y = ui.button("b").rect.y;
+            for i in 0..40 {
+                ui.push_id_index(i, |ui| {
+                    ui.label("filler");
+                });
+            }
+        });
+    });
+}
+
+fn settled_page() -> (Context, Page) {
+    let mut ctx = Context::new();
+    let mut page = Page::default();
+    for _ in 0..3 {
+        page_frame(&mut ctx, &mut page);
+    }
+    (ctx, page)
+}
+
+#[test]
+fn the_innermost_scrollable_widget_takes_the_wheel() {
+    let (mut ctx, mut page) = settled_page();
+    let top = page.outer_y;
+    ctx.input_mut().set_mouse_pos(100.0, 80.0);
+    ctx.input_mut().add_precise_scroll(0.0, -100.0);
+    for _ in 0..3 {
+        page_frame(&mut ctx, &mut page);
+    }
+    assert_eq!(page.first_row, 5);
+    assert_eq!(page.outer_y, top);
+
+    // At its end the area around it goes on.
+    ctx.input_mut().add_precise_scroll(0.0, -1000.0);
+    for _ in 0..3 {
+        page_frame(&mut ctx, &mut page);
+    }
+    assert_eq!(page.outer_y, top);
+    ctx.input_mut().add_precise_scroll(0.0, -30.0);
+    for _ in 0..3 {
+        page_frame(&mut ctx, &mut page);
+    }
+    assert_eq!(page.outer_y, top - 30.0);
+}
+
+fn drag_down(ctx: &mut Context, page: &mut Page, y: f32) {
+    ctx.input_mut().set_mouse_pos(100.0, y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    page_frame(&mut *ctx, &mut *page);
+    for i in 1..=5 {
+        ctx.input_mut().set_mouse_pos(100.0, y - (i as f32) * 10.0);
+        page_frame(&mut *ctx, &mut *page);
+    }
+}
+
+#[test]
+fn dragging_a_slider_does_not_scroll_the_area_around_it() {
+    let (mut ctx, mut page) = settled_page();
+    let top = page.outer_y;
+    let y = page.slider_y + 18.0;
+    drag_down(&mut ctx, &mut page, y);
+    assert_eq!(page.outer_y, top);
+    // The slider still has the pointer.
+    ctx.input_mut().set_mouse_pos(1000.0, y);
+    page_frame(&mut ctx, &mut page);
+    assert_eq!(page.value, 1.0);
+}
+
+#[test]
+fn dragging_a_button_scrolls() {
+    let (mut ctx, mut page) = settled_page();
+    let top = page.outer_y;
+    let y = page.button_y + 10.0;
+    drag_down(&mut ctx, &mut page, y);
+    page_frame(&mut ctx, &mut page);
+    assert!(page.outer_y < top - 30.0, "{} {}", page.outer_y, top);
+}
+
+#[test]
+fn only_the_inner_of_two_scroll_areas_is_dragged() {
+    let mut ctx = Context::new();
+    let mut at = (0.0f32, 0.0f32);
+    let mut frame = |ctx: &mut Context, at: &mut (f32, f32)| {
+        ctx.run(400.0, 300.0, DT, |ui| {
+            ui.scroll_area("outer", 300.0, |ui| {
+                at.0 = ui.label("top").rect.y;
+                ui.scroll_area("inner", 120.0, |ui| {
+                    at.1 = ui.label("inner top").rect.y;
+                    ui.add_space(500.0);
+                    ui.label("inner end");
+                });
+                ui.add_space(900.0);
+                ui.label("end");
+            });
+        });
+    };
+    for _ in 0..3 {
+        frame(&mut ctx, &mut at);
+    }
+    let start = at;
+    ctx.input_mut().set_mouse_pos(100.0, 100.0);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    frame(&mut ctx, &mut at);
+    for i in 1..=5 {
+        ctx.input_mut()
+            .set_mouse_pos(100.0, 100.0 - (i as f32) * 10.0);
+        frame(&mut ctx, &mut at);
+    }
+    assert_eq!(at.0, start.0);
+    assert!(at.1 < start.1 - 30.0, "{:?} {:?}", at, start);
+}
+
+#[derive(Clone, Default)]
+struct SeenPopup {
+    rect: Option<Rect>,
+    first: String,
+    last: String,
+    selected: usize,
+}
+
+struct PopupSpy(Rc<RefCell<SeenPopup>>);
+
+impl StylePainter for PopupSpy {
+    fn paint_combo_popup(
+        &self,
+        _canvas: &mut Canvas,
+        rect: Rect,
+        items: &[String],
+        selection: (usize, Option<usize>),
+        _open_t: f32,
+        _theme: &Theme,
+    ) {
+        *self.0.borrow_mut() = SeenPopup {
+            rect: Some(rect),
+            first: items[0].clone(),
+            last: items[items.len() - 1].clone(),
+            selected: selection.0,
+        };
+    }
+}
+
+fn combo_frame(ctx: &mut Context, names: &[String], selected: &mut usize) {
+    let options: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    ctx.run(300.0, 240.0, DT, |ui| {
+        ui.add_space(60.0);
+        ui.combo_box("c", &options, selected);
+    });
+}
+
+fn open_combo(selected: &mut usize) -> (Context, Rc<RefCell<SeenPopup>>, Vec<String>) {
+    let names: Vec<String> = (0..60).map(|i| format!("item {}", i)).collect();
+    let seen = Rc::new(RefCell::new(SeenPopup::default()));
+    let mut ctx = Context::new();
+    ctx.set_painter(PopupSpy(Rc::clone(&seen)));
+    combo_frame(&mut ctx, &names, selected);
+    combo_frame(&mut ctx, &names, selected);
+    click(&mut ctx, 100.0, 75.0, |c| combo_frame(c, &names, selected));
+    (ctx, seen, names)
+}
+
+#[test]
+fn a_long_combo_list_stays_in_the_window_and_scrolls() {
+    let mut selected = 30usize;
+    let (mut ctx, seen, names) = open_combo(&mut selected);
+    for _ in 0..30 {
+        combo_frame(&mut ctx, &names, &mut selected);
+    }
+    // The click that opened the list picked nothing.
+    assert_eq!(selected, 30);
+    let now = seen.borrow().clone();
+    let pop = now.rect.unwrap();
+    assert!(pop.y >= 0.0 && pop.bottom() <= 240.0, "{:?}", pop);
+    // It opens at the selected row.
+    assert!(now.selected < 60);
+    assert_ne!(now.first, "item 0");
+
+    // The wheel reaches both ends.
+    ctx.input_mut()
+        .set_mouse_pos(pop.x + 30.0, pop.bottom() - 10.0);
+    ctx.input_mut().add_scroll(0.0, 10_000.0);
+    combo_frame(&mut ctx, &names, &mut selected);
+    assert_eq!(seen.borrow().first, "item 0");
+    ctx.input_mut().add_scroll(0.0, -10_000.0);
+    combo_frame(&mut ctx, &names, &mut selected);
+    assert_eq!(seen.borrow().last, "item 59");
+
+    // A click picks the row that is shown there.
+    click(&mut ctx, pop.x + 30.0, pop.bottom() - 10.0, |c| {
+        combo_frame(c, &names, &mut selected);
+    });
+    combo_frame(&mut ctx, &names, &mut selected);
+    assert_eq!(selected, 59);
+}
+
+#[test]
+fn a_long_combo_list_follows_its_scrollbar_and_the_keyboard() {
+    let mut selected = 0usize;
+    let (mut ctx, seen, names) = open_combo(&mut selected);
+    combo_frame(&mut ctx, &names, &mut selected);
+    let pop = seen.borrow().rect.unwrap();
+    ctx.input_mut()
+        .set_mouse_pos(pop.right() - 5.0, pop.y + 10.0);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    combo_frame(&mut ctx, &names, &mut selected);
+    ctx.input_mut().set_mouse_pos(pop.right() - 5.0, 500.0);
+    combo_frame(&mut ctx, &names, &mut selected);
+    assert_eq!(seen.borrow().last, "item 59");
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    combo_frame(&mut ctx, &names, &mut selected);
+    combo_frame(&mut ctx, &names, &mut selected);
+    assert_eq!(selected, 0);
+
+    // The arrow keys bring the selected row back into view.
+    ctx.input_mut().set_mouse_pos(5.0, 5.0);
+    ctx.input_mut().press_key(Key::Tab);
+    combo_frame(&mut ctx, &names, &mut selected);
+    ctx.input_mut().press_key(Key::ArrowDown);
+    combo_frame(&mut ctx, &names, &mut selected);
+    assert_eq!(selected, 1);
+    assert_eq!(seen.borrow().first, "item 1");
+}
+
+#[test]
+fn a_long_context_menu_stays_in_the_window() {
+    let names: Vec<String> = (0..40).map(|i| format!("do {}", i)).collect();
+    let items: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    let seen = Rc::new(RefCell::new(SeenPopup::default()));
+    let mut ctx = Context::new();
+    ctx.set_painter(PopupSpy(Rc::clone(&seen)));
+    let mut picked = None;
+    let mut frame = |ctx: &mut Context, picked: &mut Option<usize>| {
+        ctx.run(300.0, 240.0, DT, |ui| {
+            let resp = ui.button("menu");
+            if let Some(i) = ui.context_menu(&resp, &items) {
+                *picked = Some(i);
+            }
+        });
+    };
+    frame(&mut ctx, &mut picked);
+    ctx.input_mut().set_mouse_pos(10.0, 10.0);
+    ctx.input_mut().mouse_down(MouseButton::Right);
+    frame(&mut ctx, &mut picked);
+    ctx.input_mut().mouse_up(MouseButton::Right);
+    frame(&mut ctx, &mut picked);
+    frame(&mut ctx, &mut picked);
+    let pop = seen.borrow().rect.unwrap();
+    assert!(pop.y >= 0.0 && pop.bottom() <= 240.0, "{:?}", pop);
+    ctx.input_mut()
+        .set_mouse_pos(pop.x + 30.0, pop.bottom() - 10.0);
+    ctx.input_mut().add_scroll(0.0, -10_000.0);
+    frame(&mut ctx, &mut picked);
+    click(&mut ctx, pop.x + 30.0, pop.bottom() - 10.0, |c| {
+        frame(c, &mut picked);
+    });
+    frame(&mut ctx, &mut picked);
+    assert_eq!(picked, Some(39));
+}
+
+#[test]
+fn a_focused_widget_that_is_gone_takes_no_keys() {
+    let mut text = String::new();
+    let mut ctx = focused_field(&mut text);
+    ctx.run(400.0, 300.0, DT, |ui| {
+        ui.label("the field is not shown");
+    });
+    assert!(!ctx.wants_keyboard());
+    one_field(&mut ctx, &mut text);
+    assert!(ctx.wants_keyboard());
+}
+
+#[test]
+fn wrapping_keeps_words_whole() {
+    let measure = |s: &str, _size: f32| (s.chars().count() as f32) * 10.0;
+    let segments = vec![RichSegment::text("Der Käse schmeckt süß")];
+    let layout = layout_rich_text(&segments, 90.0, 14.0, 18.0, measure);
+    let words: Vec<String> = layout
+        .lines
+        .iter()
+        .map(|line| {
+            let mut all = String::new();
+            for run in &line.runs {
+                if let RichRunKind::Text { text, .. } = &run.kind {
+                    all.push_str(text);
+                }
+            }
+            all.trim_end().to_string()
+        })
+        .collect();
+    assert_eq!(words, ["Der Käse", "schmeckt", "süß"]);
+}
+
+#[cfg(feature = "window")]
+#[test]
+fn losing_the_focus_lets_go_of_the_modifiers() {
+    let mut input = InputState::new();
+    input.modifiers.alt = true;
+    input.ime_preedit = Some("ni".to_string());
+    input.handle_window_event(&window::Event::Focused(false));
+    assert_eq!(input.modifiers, Modifiers::default());
+    assert_eq!(input.ime_preedit, None);
+}

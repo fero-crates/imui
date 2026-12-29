@@ -62,6 +62,17 @@ impl TooltipMemory {
 /// `rects`, `clips`, `anims`) lives directly on [`Memory`], while all widget-specific persistent
 /// state (both built-in and user-defined) is stored in the generic type-erased `state` map with
 /// automatic idle-entry garbage collection.
+/// A scrollable widget of one frame, as the next frame's mouse wheel sees it.
+pub(crate) struct WheelRegion {
+    pub(crate) id: WidgetId,
+    /// Floating window it is in, and whether it is in a modal.
+    pub(crate) layer: (Option<WidgetId>, bool),
+    /// Visible part.
+    pub(crate) rect: Rect,
+    /// Whether it has room to scroll up and down.
+    pub(crate) room: (bool, bool),
+}
+
 pub(crate) struct Memory {
     pub(crate) frame_index: u64,
     pub(crate) hot: Option<WidgetId>,
@@ -76,6 +87,11 @@ pub(crate) struct Memory {
     pub(crate) frame_dt: f32,
     pub(crate) pointer_over_ui: bool,
     pub(crate) pointer_dragging: bool,
+    /// The scroll area that a press on its content belongs to.
+    pub(crate) drag_scroll_owner: Option<WidgetId>,
+    /// Scrollable widgets, the inner ones before those around them.
+    pub(crate) prev_wheel_regions: Vec<WheelRegion>,
+    pub(crate) wheel_regions: Vec<WheelRegion>,
     pub(crate) prev_rects: HashMap<u64, Rect>,
     pub(crate) rects: HashMap<u64, Rect>,
     pub(crate) prev_clips: HashMap<u64, Rect>,
@@ -110,6 +126,9 @@ impl Memory {
             frame_dt: 1.0 / 60.0,
             pointer_over_ui: false,
             pointer_dragging: false,
+            drag_scroll_owner: None,
+            prev_wheel_regions: Vec::new(),
+            wheel_regions: Vec::new(),
             prev_rects: HashMap::new(),
             rects: HashMap::new(),
             prev_clips: HashMap::new(),
@@ -136,6 +155,7 @@ impl Memory {
         self.pointer_over_ui = false;
         self.pointer_dragging = false;
         self.ime_cursor_rect = None;
+        self.prev_wheel_regions = std::mem::take(&mut self.wheel_regions);
         self.prev_rects = std::mem::take(&mut self.rects);
         self.prev_clips = std::mem::take(&mut self.clips);
         self.prev_window_rects = std::mem::take(&mut self.window_rects);

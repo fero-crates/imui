@@ -29,9 +29,12 @@ pub struct Modifiers {
 
 impl Modifiers {
     /// Returns `true` if either `ctrl` or `meta` (Cmd on macOS) is held for shortcuts.
+    ///
+    /// `ctrl` together with `alt` does not count: Windows reports the AltGr key that way, and
+    /// AltGr types letters such as `@` and `€`.
     #[inline]
     pub fn command(&self) -> bool {
-        self.ctrl || self.meta
+        (self.ctrl && !self.alt) || self.meta
     }
 }
 
@@ -172,6 +175,16 @@ pub struct InputState {
     /// Text copied or cut by a widget during this frame (host should write to OS clipboard).
     pub clipboard_output: Option<String>,
     has_mouse_pos: bool,
+    // For each entry of `keys_pressed`: how much of `text_input` was there when it was pressed.
+    key_text_lens: Vec<usize>,
+}
+
+/// One step of a frame's typing, in the order it happened.
+pub(crate) enum TypedStep {
+    /// A key was pressed.
+    Key(Key),
+    /// Text was typed or committed by the input method.
+    Text(String),
 }
 
 impl Default for InputState {
@@ -204,6 +217,7 @@ impl InputState {
             clipboard_text: String::new(),
             clipboard_output: None,
             has_mouse_pos: false,
+            key_text_lens: Vec::new(),
         }
     }
 
@@ -284,6 +298,9 @@ impl InputState {
 
     /// Records a pressed navigation/editing [`Key`].
     pub fn press_key(&mut self, key: Key) {
+        // Keys pushed to the public list directly have no place yet: they come before the text.
+        self.key_text_lens.resize(self.keys_pressed.len(), 0);
+        self.key_text_lens.push(self.text_input.len());
         self.keys_pressed.push(key);
     }
 
@@ -313,6 +330,30 @@ impl InputState {
         false
     }
 
+    /// Returns how many times `key` was pressed during this frame, held-key repeats included.
+    pub fn key_press_count(&self, key: Key) -> usize {
+        self.keys_pressed.iter().filter(|&&k| k == key).count()
+    }
+
+    /// The keys and the text of this frame in the order they came.
+    pub(crate) fn typed_steps(&self) -> Vec<TypedStep> {
+        let mut steps = Vec::with_capacity(self.keys_pressed.len() + 1);
+        let mut done = 0usize;
+        for (i, &key) in self.keys_pressed.iter().enumerate() {
+            let at = self.key_text_lens.get(i).copied().unwrap_or(0);
+            // The text is a public field, so the place may no longer be inside it.
+            if at > done && self.text_input.is_char_boundary(at) {
+                steps.push(TypedStep::Text(self.text_input[done..at].to_string()));
+                done = at;
+            }
+            steps.push(TypedStep::Key(key));
+        }
+        if done < self.text_input.len() {
+            steps.push(TypedStep::Text(self.text_input[done..].to_string()));
+        }
+        steps
+    }
+
     /// Takes any text copied/cut by a widget during the last frame (for writing to OS clipboard).
     pub fn take_clipboard_output(&mut self) -> Option<String> {
         self.clipboard_output.take()
@@ -331,6 +372,7 @@ impl InputState {
         self.middle_pressed = false;
         self.middle_released = false;
         self.keys_pressed.clear();
+        self.key_text_lens.clear();
         self.text_input.clear();
     }
 
@@ -424,6 +466,11 @@ impl InputState {
                 self.push_text(s);
             }
             window::Event::Ime(window::ImeEvent::Disabled) => {
+                self.ime_preedit = None;
+            }
+            window::Event::Focused(false) => {
+                // Keys let go while another window has the focus are not reported.
+                self.modifiers = Modifiers::default();
                 self.ime_preedit = None;
             }
             _ => {}
