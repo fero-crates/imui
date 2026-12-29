@@ -350,8 +350,97 @@ pub(crate) fn estimate_text_width(text: &str, font_size: f32) -> f32 {
     w
 }
 
-/// Wraps `text` into lines fitting within `max_w` using `measure_w(s)` (supporting Latin word
-/// boundaries and CJK character wrapping).
+/// Whether a line may break before and after `ch` without a space: scripts written without
+/// spaces between words, and emoji.
+pub(crate) fn breaks_anywhere(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0E00..=0x0EFF         // Thai, Lao
+            | 0x1000..=0x109F   // Myanmar
+            | 0x1100..=0x11FF   // Hangul letters
+            | 0x1780..=0x17FF   // Khmer
+            | 0x2600..=0x27BF   // Symbols, older emoji
+            | 0x2E80..=0xA4CF   // CJK radicals, punctuation, kana, ideographs, Yi
+            | 0xAC00..=0xD7FF   // Hangul syllables
+            | 0xF900..=0xFAFF   // CJK compatibility ideographs
+            | 0xFE30..=0xFE4F   // CJK compatibility forms
+            | 0xFF00..=0xFFEF   // Full-width forms
+            | 0x1F000..=0x1F1E5
+            | 0x1F200..=0x1FAFF // Emoji (the letters of flags are pairs and stay together)
+            | 0x20000..=0x3FFFF // Rarer ideographs
+    )
+}
+
+/// Whether `ch` belongs to the character before it: accents, vowel signs, emoji modifiers.
+pub(crate) fn joins_previous(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x0EB1
+            | 0x0EB4..=0x0EBC
+            | 0x0EC8..=0x0ECE
+            | 0x102B..=0x103E
+            | 0x1160..=0x11FF
+            | 0x17B4..=0x17D3
+            | 0x200D
+            | 0x20D0..=0x20FF
+            | 0x3099..=0x309A
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+    )
+}
+
+/// Whether a line may break at the space `ch`.
+pub(crate) fn is_break_space(ch: char) -> bool {
+    ch.is_whitespace() && ch != '\u{a0}' && ch != '\u{202f}'
+}
+
+/// Splits `para` into the pieces a line may break between, calling `piece(text, after_space)`.
+/// Runs of spaces are not part of any piece.
+pub(crate) fn for_each_piece<'t>(para: &'t str, mut piece: impl FnMut(&'t str, bool)) {
+    let mut start: Option<usize> = None;
+    let mut spaced = false;
+    // The current piece ends after this character, whatever follows (except what joins it).
+    let mut single = false;
+    let mut joiner = false;
+    for (i, ch) in para.char_indices() {
+        if is_break_space(ch) {
+            if let Some(from) = start.take() {
+                piece(&para[from..i], spaced);
+            }
+            spaced = true;
+            single = false;
+            joiner = false;
+            continue;
+        }
+        let joined = start.is_some() && (joiner || joins_previous(ch));
+        let anywhere = breaks_anywhere(ch);
+        if !joined {
+            if let Some(from) = start {
+                if single || anywhere {
+                    piece(&para[from..i], spaced);
+                    spaced = false;
+                    start = Some(i);
+                }
+            } else {
+                start = Some(i);
+            }
+            single = anywhere;
+        }
+        joiner = ch == '\u{200d}';
+    }
+    if let Some(from) = start {
+        piece(&para[from..], spaced);
+    }
+}
+
+/// Wraps `text` into lines fitting within `max_w` using `measure_w(s)`. Lines break at spaces,
+/// and between any two characters of scripts written without them. A run of spaces counts as one;
+/// a word wider than `max_w` gets a line of its own.
 pub(crate) fn wrap_text_lines<F: Fn(&str) -> f32>(
     text: &str,
     max_w: f32,
@@ -359,60 +448,24 @@ pub(crate) fn wrap_text_lines<F: Fn(&str) -> f32>(
 ) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for para in text.split('\n') {
-        if para.is_empty() {
-            lines.push(String::new());
-            continue;
-        }
         let mut cur = String::new();
-        let mut word = String::new();
-        for ch in para.chars() {
-            let is_cjk = !ch.is_ascii() && !ch.is_whitespace();
-            if ch.is_whitespace() || is_cjk {
-                if !word.is_empty() {
-                    let cand = if cur.is_empty() {
-                        word.clone()
-                    } else {
-                        format!("{} {}", cur, word)
-                    };
-                    if !cur.is_empty() && measure_w(&cand) > max_w {
-                        lines.push(cur);
-                        cur = word;
-                    } else {
-                        cur = cand;
-                    }
-                    word = String::new();
-                }
-                if is_cjk {
-                    let mut cand = cur.clone();
-                    cand.push(ch);
-                    if !cur.is_empty() && measure_w(&cand) > max_w {
-                        lines.push(cur);
-                        cur = ch.to_string();
-                    } else {
-                        cur = cand;
-                    }
-                }
-            } else {
-                word.push(ch);
+        for_each_piece(para, |piece, after_space| {
+            if cur.is_empty() {
+                cur.push_str(piece);
+                return;
             }
-        }
-        if !word.is_empty() {
-            let cand = if cur.is_empty() {
-                word.clone()
-            } else {
-                format!("{} {}", cur, word)
-            };
-            if !cur.is_empty() && measure_w(&cand) > max_w {
-                lines.push(cur);
-                cur = word;
-            } else {
-                cur = cand;
+            let fits = cur.len();
+            if after_space {
+                cur.push(' ');
             }
-        }
+            cur.push_str(piece);
+            if measure_w(&cur) > max_w {
+                cur.truncate(fits);
+                lines.push(std::mem::take(&mut cur));
+                cur.push_str(piece);
+            }
+        });
         lines.push(cur);
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
     }
     lines
 }
@@ -430,5 +483,35 @@ mod tests {
         assert_eq!(lines[1], "world");
         assert_eq!(lines[2], "你好世界");
         assert_eq!(lines[3], "测试");
+    }
+
+    fn wrap10(text: &str, cols: usize) -> Vec<String> {
+        wrap_text_lines(text, (cols as f32) * 10.0, |s| {
+            (s.chars().count() as f32) * 10.0
+        })
+    }
+
+    #[test]
+    fn words_with_accents_and_other_alphabets_stay_whole() {
+        assert_eq!(wrap10("Der Käse schmeckt", 8), ["Der Käse", "schmeckt"]);
+        assert_eq!(wrap10("Привет мир", 7), ["Привет", "мир"]);
+        assert_eq!(wrap10("naïve café", 6), ["naïve", "café"]);
+        assert_eq!(wrap10("100\u{a0}km weit", 6), ["100\u{a0}km", "weit"]);
+    }
+
+    #[test]
+    fn spaces_next_to_cjk_are_kept() {
+        assert_eq!(wrap10("使用 fero 编写", 20), ["使用 fero 编写"]);
+        assert_eq!(wrap10("使用 fero 编写", 7), ["使用 fero", "编写"]);
+        assert_eq!(wrap10("版本2 是", 20), ["版本2 是"]);
+        assert_eq!(wrap10("a  b", 20), ["a b"]);
+    }
+
+    #[test]
+    fn marks_and_emoji_sequences_are_not_split() {
+        assert_eq!(wrap10("か\u{3099}き", 1), ["か\u{3099}", "き"]);
+        let family = "👩\u{200d}👩\u{200d}👧";
+        assert_eq!(wrap10(&format!("{}{}", family, family), 5), [family, family]);
+        assert_eq!(wrap10("👍\u{1f3fd}👍", 1), ["👍\u{1f3fd}", "👍"]);
     }
 }

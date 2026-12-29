@@ -10,7 +10,10 @@
 use canvas::{Canvas, Color, ImageId, Paint, Rect, TextAlign, TextBaseline};
 use math::Vec2;
 
-use crate::context::Response;
+use crate::{
+    context::Response,
+    layout_bridge::{for_each_piece, is_break_space},
+};
 
 /// A single inline element inside a rich text run — either styled text or an inline image/icon.
 #[derive(Clone, Debug, PartialEq)]
@@ -556,63 +559,35 @@ enum Atom<'a> {
 }
 
 fn tokenize_text<'a>(s: &'a str, style: &TextStyleKey<'a>, out: &mut Vec<Atom<'a>>) {
-    let mut i = 0usize;
-    let mut word_start: Option<usize> = None;
-
-    let flush_word = |start: &mut Option<usize>, end: usize, dst: &mut Vec<Atom<'a>>| {
-        if let Some(st) = start.take() {
-            if st < end {
-                dst.push(Atom::Word {
-                    text: &s[st..end],
-                    style: TextStyleKey {
-                        color: style.color,
-                        size: style.size,
-                        italic: style.italic,
-                        underline: style.underline,
-                        link: style.link,
-                    },
+    let copy_style = || TextStyleKey {
+        color: style.color,
+        size: style.size,
+        italic: style.italic,
+        underline: style.underline,
+        link: style.link,
+    };
+    let mut rest = s;
+    while !rest.is_empty() {
+        // Words up to the next white space, then that one character.
+        let end = rest.find(is_break_space).unwrap_or_else(|| rest.len());
+        for_each_piece(&rest[..end], |text, _| {
+            out.push(Atom::Word {
+                text,
+                style: copy_style(),
+            });
+        });
+        rest = &rest[end..];
+        if let Some(ch) = rest.chars().next() {
+            if ch == '\n' {
+                out.push(Atom::Newline);
+            } else if ch != '\r' {
+                out.push(Atom::Space {
+                    style: copy_style(),
                 });
             }
+            rest = &rest[ch.len_utf8()..];
         }
-    };
-
-    for (idx, ch) in s.char_indices() {
-        if ch == '\n' {
-            flush_word(&mut word_start, idx, &mut *out);
-            out.push(Atom::Newline);
-        } else if ch == '\r' {
-            flush_word(&mut word_start, idx, &mut *out);
-        } else if ch.is_whitespace() {
-            flush_word(&mut word_start, idx, &mut *out);
-            out.push(Atom::Space {
-                style: TextStyleKey {
-                    color: style.color,
-                    size: style.size,
-                    italic: style.italic,
-                    underline: style.underline,
-                    link: style.link,
-                },
-            });
-        } else if !ch.is_ascii() {
-            // CJK and other non-ASCII scripts wrap cleanly at character boundaries.
-            flush_word(&mut word_start, idx, &mut *out);
-            let next = idx + ch.len_utf8();
-            out.push(Atom::Word {
-                text: &s[idx..next],
-                style: TextStyleKey {
-                    color: style.color,
-                    size: style.size,
-                    italic: style.italic,
-                    underline: style.underline,
-                    link: style.link,
-                },
-            });
-        } else if word_start.is_none() {
-            word_start = Some(idx);
-        }
-        i = idx + ch.len_utf8();
     }
-    flush_word(&mut word_start, i, &mut *out);
 }
 
 fn push_text_run(
@@ -802,7 +777,7 @@ where
                     );
                 }
 
-                // If a single long ASCII word exceeds `wrap_limit`, split it by character so it
+                // If a single long word exceeds `wrap_limit`, split it by character so it
                 // never overflows the container's right edge.
                 if wrap_limit.is_finite() && w > wrap_limit && text.chars().count() > 1 {
                     for (ci, ch) in text.char_indices() {
