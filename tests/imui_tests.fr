@@ -2432,3 +2432,53 @@ fn test_tooltip_locking_can_be_disabled_globally_or_per_widget() {
     });
     assert!(!st.visible);
 }
+
+#[test]
+fn test_rich_text_preserves_inter_segment_spaces_when_measurer_strips_edge_spaces() {
+    let segs = [
+        RichSegment::text("持续 "),
+        RichSegment::colored("6", Color::rgb(1.0, 0.85, 0.2)),
+        RichSegment::text(" 秒"),
+    ];
+    // Simulate a font layout backend whose `width()` strips leading/trailing spaces (so `" "` -> 0,
+    // `"持续 "` -> same width as `"持续"`), while interior spaces like `"a a"` advance normally.
+    let measure = |s: &str, sz: f32| -> f32 {
+        let trimmed = s.trim_matches(' ');
+        let mut w = 0.0f32;
+        for ch in trimmed.chars() {
+            w += if ch == ' ' {
+                sz * 0.3
+            } else if ch.is_ascii() {
+                sz * 0.55
+            } else {
+                sz
+            };
+        }
+        w
+    };
+    let laid = layout_rich_text(&segs, 400.0, 14.0, 20.0, measure);
+    assert_eq!(laid.lines.len(), 1);
+    let runs = &laid.lines[0].runs;
+    assert_eq!(runs.len(), 3);
+
+    // Run 0 ("持续 ") must include the trailing space advance so Run 1 ("6") is not glued to
+    // "持续".
+    let expected_space = 14.0 * 0.3;
+    let expected_r0 = 2.0 * 14.0 + expected_space;
+    assert!(
+        (runs[0].width - expected_r0).abs() < 0.01,
+        "run 0 width {} != expected {}",
+        runs[0].width,
+        expected_r0
+    );
+    assert!((runs[1].x - expected_r0).abs() < 0.01);
+
+    // Run 2 (" 秒") must also account for its leading space width.
+    let expected_r2 = 14.0 + expected_space;
+    assert!(
+        (runs[2].width - expected_r2).abs() < 0.01,
+        "run 2 width {} != expected {}",
+        runs[2].width,
+        expected_r2
+    );
+}

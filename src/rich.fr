@@ -728,6 +728,29 @@ where
         *cur_h = base_lh;
     };
 
+    let measure_space = |sz: f32| -> f32 {
+        let direct = measure(" ", sz);
+        if direct > 0.25 {
+            return direct;
+        }
+        let diff = measure("a a", sz) - measure("aa", sz);
+        if diff > 0.25 { diff } else { sz * 0.28 }
+    };
+    let measure_run = |text: &str, sz: f32| -> f32 {
+        let trimmed = text.trim_matches(' ');
+        let pad_spaces = text.len() - trimmed.len();
+        if pad_spaces == 0 {
+            return measure(text, sz);
+        }
+        let raw = measure(text, sz);
+        let core = if trimmed.is_empty() {
+            0.0
+        } else {
+            measure(trimmed, sz)
+        };
+        raw.max(core + (pad_spaces as f32) * measure_space(sz))
+    };
+
     for atom in atoms {
         match atom {
             Atom::Newline => {
@@ -747,7 +770,7 @@ where
                 if cur_runs.is_empty() && auto_wrapped {
                     continue;
                 }
-                let sw = measure(" ", style.size);
+                let sw = measure_space(style.size);
                 if wrap_limit.is_finite() && !cur_runs.is_empty() && cur_x + sw > wrap_limit {
                     commit_line(
                         &mut lines,
@@ -853,7 +876,7 @@ where
         for (ri, run) in line.runs.iter_mut().enumerate() {
             match &run.kind {
                 RichRunKind::Text { text, size, .. } => {
-                    let exact_w = measure(text, *size);
+                    let exact_w = measure_run(text, *size);
                     run.x = lx;
                     run.width = exact_w;
                     lx += exact_w;
