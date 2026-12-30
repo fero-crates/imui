@@ -61,9 +61,26 @@ impl<'a> TextMeasurer<'a> {
                         line_height: None,
                         letter_spacing: 0.0,
                     };
-                    let layout =
-                        font::TextLayout::compute(fc, text, style, font::LayoutOptions::default());
-                    return layout.width();
+                    let layout_w = |s: &str| {
+                        font::TextLayout::compute(fc, s, style, font::LayoutOptions::default())
+                            .width()
+                    };
+                    let raw = layout_w(text);
+                    let trimmed = text.trim_matches(' ');
+                    let pad_spaces = text.len() - trimmed.len();
+                    if pad_spaces == 0 {
+                        return raw;
+                    }
+                    // `font::TextLayout::width()` drops leading/trailing/whitespace-only advances;
+                    // measure ASCII space width via a sentinel pair so inter-run spaces stay
+                    // intact.
+                    let space_w = (layout_w("a a") - layout_w("aa")).max(size * 0.28);
+                    let core_w = if trimmed.is_empty() {
+                        0.0
+                    } else {
+                        layout_w(trimmed)
+                    };
+                    return raw.max(core_w + (pad_spaces as f32) * space_w);
                 }
                 estimate_text_width(text, size)
             }
