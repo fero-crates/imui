@@ -1692,6 +1692,13 @@ fn show_popup_list(ov: &mut OverlayCtx<'_>, list: PopupList) {
             hover_t: 1.0,
             ..WidgetState::default()
         };
+        ov.painter.paint_scroll_overflow(
+            ov.canvas,
+            pop.inset(1.0),
+            (first as f32) * row_h,
+            ((max_first - first) as f32) * row_h,
+            &list.theme,
+        );
         ov.painter
             .paint_scrollbar(ov.canvas, bar, thumb, st, &list.theme);
     }

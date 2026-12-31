@@ -873,6 +873,26 @@ pub trait StylePainter {
         );
     }
 
+    /// Paints optional top/bottom overflow cues (such as edge fade shadows or subtle scroll
+    /// indicators) over a scrollable viewport whenever hidden content exists above
+    /// (`overflow_top > 0.0`) or below (`overflow_bottom > 0.0`).
+    ///
+    /// Called immediately before [`StylePainter::paint_scrollbar`] for `scroll_area`,
+    /// `virtual_list`, `table` bodies, and scrollable `combo` popups whenever content exceeds
+    /// the viewport. Both `overflow_top` and `overflow_bottom` are non-negative pixel distances
+    /// of hidden content beyond the respective edge, allowing painters to draw either crisp
+    /// binary indicators or smooth distance-ramped edge fades. The default implementation is a
+    /// no-op so existing skins stay unchanged.
+    fn paint_scroll_overflow(
+        &self,
+        _canvas: &mut Canvas,
+        _viewport: Rect,
+        _overflow_top: f32,
+        _overflow_bottom: f32,
+        _theme: &Theme,
+    ) {
+    }
+
     /// Paints a keyboard navigation focus ring around a focused widget (`Tab` / `Shift+Tab`
     /// navigation).
     ///

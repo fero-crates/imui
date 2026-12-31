@@ -2482,3 +2482,86 @@ fn test_rich_text_preserves_inter_segment_spaces_when_measurer_strips_edge_space
         expected_r2
     );
 }
+
+#[test]
+fn test_scroll_area_invokes_paint_scroll_overflow_with_distances() {
+    struct OverflowSpy(std::rc::Rc<std::cell::RefCell<Vec<(Rect, f32, f32)>>>);
+    impl StylePainter for OverflowSpy {
+        fn paint_scroll_overflow(
+            &self,
+            _canvas: &mut Canvas,
+            viewport: Rect,
+            overflow_top: f32,
+            overflow_bottom: f32,
+            _theme: &Theme,
+        ) {
+            self.0
+                .borrow_mut()
+                .push((viewport, overflow_top, overflow_bottom));
+        }
+    }
+
+    let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut ctx = Context::new();
+    ctx.set_painter(OverflowSpy(std::rc::Rc::clone(&calls)));
+
+    let run_frame = |ctx: &mut Context, items: usize, scroll_dy: f32| {
+        if scroll_dy != 0.0 {
+            ctx.input_mut().set_mouse_pos(120.0, 80.0);
+            ctx.input_mut().add_scroll(0.0, scroll_dy);
+        }
+        ctx.run(320.0, 240.0, 1.0 / 60.0, |ui| {
+            ui.panel("p", Rect::new(10.0, 10.0, 260.0, 160.0), None, |ui| {
+                ui.scroll_area("sa", 120.0, |ui| {
+                    for i in 0..items {
+                        ui.label(&format!("Row {i}"));
+                    }
+                });
+            });
+        });
+    };
+
+    // 1. Non-overflowing content never invokes `paint_scroll_overflow`.
+    run_frame(&mut ctx, 2, 0.0);
+    run_frame(&mut ctx, 2, 0.0);
+    assert!(calls.borrow().is_empty());
+
+    // 2. Overflowing content at scroll top: overflow_top == 0, overflow_bottom > 0.
+    run_frame(&mut ctx, 18, 0.0);
+    calls.borrow_mut().clear();
+    run_frame(&mut ctx, 18, 0.0);
+    {
+        let c = calls.borrow();
+        assert_eq!(c.len(), 1);
+        let (vp, top, bot) = c[0];
+        assert!(vp.width > 100.0 && (vp.height - 120.0).abs() < 1.0);
+        assert!(top <= 0.5, "expected top <= 0.5, got {top}");
+        assert!(bot > 40.0, "expected bot > 40.0, got {bot}");
+    }
+
+    // 3. Scroll down into the middle: both top and bottom overflow are positive.
+    run_frame(&mut ctx, 18, -60.0);
+    calls.borrow_mut().clear();
+    run_frame(&mut ctx, 18, 0.0);
+    {
+        let c = calls.borrow();
+        assert_eq!(c.len(), 1);
+        let (_, top, bot) = c[0];
+        assert!(top > 10.0, "expected top > 10.0, got {top}");
+        assert!(bot > 10.0, "expected bot > 10.0, got {bot}");
+    }
+
+    // 4. Scroll all the way to the bottom: overflow_top > 0, overflow_bottom == 0.
+    for _ in 0..8 {
+        run_frame(&mut ctx, 18, -200.0);
+    }
+    calls.borrow_mut().clear();
+    run_frame(&mut ctx, 18, 0.0);
+    {
+        let c = calls.borrow();
+        assert_eq!(c.len(), 1);
+        let (_, top, bot) = c[0];
+        assert!(top > 40.0, "expected top > 40.0, got {top}");
+        assert!(bot <= 0.5, "expected bot <= 0.5, got {bot}");
+    }
+}

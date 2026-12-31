@@ -1517,6 +1517,13 @@ impl<'a> Ui<'a> {
                     tr.width,
                     th,
                 );
+                ctx.painter.paint_scroll_overflow(
+                    ctx.canvas,
+                    r,
+                    scroll_y.max(0.0),
+                    (ms - scroll_y).max(0.0),
+                    &theme,
+                );
                 ctx.painter
                     .paint_scrollbar(ctx.canvas, tr, thumb, sb_state, &theme);
             }

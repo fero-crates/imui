@@ -203,6 +203,13 @@ impl<'a> Ui<'a> {
                         tr.width,
                         th,
                     );
+                    ctx.painter.paint_scroll_overflow(
+                        ctx.canvas,
+                        r,
+                        scroll_y.max(0.0),
+                        (ms - scroll_y).max(0.0),
+                        &theme,
+                    );
                     ctx.painter
                         .paint_scrollbar(ctx.canvas, tr, thumb, sb_state, &theme);
                 }
@@ -515,6 +522,14 @@ impl<'a> Ui<'a> {
                         tr.y + (scroll_y.clamp(0.0, ms) / ms) * travel,
                         tr.width,
                         th,
+                    );
+                    let body_vp = Rect::new(r.x, r.y + header_h, r.width, bh);
+                    ctx.painter.paint_scroll_overflow(
+                        ctx.canvas,
+                        body_vp,
+                        scroll_y.max(0.0),
+                        (ms - scroll_y).max(0.0),
+                        &sb_theme,
                     );
                     ctx.painter
                         .paint_scrollbar(ctx.canvas, tr, thumb, sb_state, &sb_theme);
