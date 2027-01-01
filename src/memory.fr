@@ -265,8 +265,8 @@ impl Memory {
     }
 
     /// Advances a normalized `[0.0, 1.0]` timer linearly toward `target` over `duration_secs`
-    /// scaled by `speed_mult` (initializing unseen keys at `0.0` so popups animate cleanly on
-    /// first appearance).
+    /// scaled by `speed_mult` (initializing unseen or previously unmounted keys at `0.0` so
+    /// conditional popups and modals animate cleanly on every appearance).
     pub(crate) fn animate_linear(
         &mut self,
         key: u64,
@@ -286,7 +286,11 @@ impl Memory {
             );
             return t;
         }
-        let cur = self.anims.get(&key).map_or(0.0, |e| e.value);
+        let cur = self
+            .anims
+            .get(&key)
+            .filter(|e| e.last_frame.saturating_add(1) >= now)
+            .map_or(0.0, |e| e.value);
         let step = (self.frame_dt * speed_mult) / duration_secs;
         let next = if cur < t {
             (cur + step).min(t)
@@ -303,6 +307,19 @@ impl Memory {
             },
         );
         next
+    }
+
+    /// Returns the stored raw animation progress for `key`, if present.
+    #[inline]
+    pub(crate) fn anim_value(&self, key: u64) -> Option<f32> {
+        self.anims.get(&key).map(|e| e.value)
+    }
+
+    /// Removes a stored animation entry so its next [`Memory::animate_linear`] call starts fresh
+    /// from `0.0`.
+    #[inline]
+    pub(crate) fn clear_anim(&mut self, key: u64) {
+        self.anims.remove(&key);
     }
 
     /// Returns a mutable reference to typed persistent state for `id`, initializing it via `init`

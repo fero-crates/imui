@@ -945,12 +945,21 @@ impl<'a> Ui<'a> {
         F: FnOnce(&mut Ui<'a>),
     {
         let mid = self.current_id().child("modal").child(id);
+        let was_open = self.memory.was_modal_open(mid);
+        if *open && !was_open {
+            // If a modal was dismissed via `[×]` / backdrop / `Escape` on the immediately
+            // preceding frame (leaving its animation entry at `1.0`) and reopened on the very next
+            // frame with zero unmounted frames in between, restart its entrance animation from 0.
+            let anim_key = self.current_id().child("__eased").child(id).0;
+            if self.memory.anim_value(anim_key).is_some_and(|v| v >= 0.99) {
+                self.memory.clear_anim(anim_key);
+            }
+        }
         let t = self.animate_eased(id, *open, 0.22, Easing::EaseOutBack);
         if !*open && t <= 0.01 {
             return false;
         }
         let alpha = t.clamp(0.0, 1.0);
-        let was_open = self.memory.was_modal_open(mid);
         let is_top_input = was_open && self.memory.prev_top_modal() == Some(mid);
 
         let scale = 0.90 + 0.10 * t;

@@ -2834,3 +2834,140 @@ fn test_stacked_modals_isolate_input_escape_and_painter_hooks() {
     });
     assert_eq!(parent_clicks, 1, "parent modal must regain interactivity");
 }
+
+#[test]
+fn test_modal_reopen_replays_animation_when_conditionally_unmounted() {
+    let mut ctx = Context::new();
+    let target_w = 400.0f32;
+    let target_h = 240.0f32;
+    let dt = 1.0f32 / 60.0;
+    let mid = WidgetId::ROOT.child("modal").child("settings");
+
+    // 1) First open: starts scaled down on frame 1 and settles to full width.
+    let mut open = true;
+    ctx.run(800.0, 600.0, dt, |ui| {
+        ui.modal(
+            "settings",
+            "Settings",
+            Vec2::new(target_w, target_h),
+            &mut open,
+            |ui| {
+                ui.label("Body");
+            },
+        );
+    });
+    let r1 = ctx.widget_rect(mid).expect("modal rect on first open");
+    assert!(
+        r1.width < target_w - 10.0,
+        "first open must start scaled down, got {:.1}",
+        r1.width
+    );
+    for _ in 0..20 {
+        ctx.run(800.0, 600.0, dt, |ui| {
+            ui.modal(
+                "settings",
+                "Settings",
+                Vec2::new(target_w, target_h),
+                &mut open,
+                |ui| {
+                    ui.label("Body");
+                },
+            );
+        });
+    }
+    let r_settled = ctx.widget_rect(mid).expect("settled modal rect");
+    assert!((r_settled.width - target_w).abs() < 0.5);
+
+    // 2) Conditional unmount for 1 frame (caller stops calling ui.modal), then reopen with the
+    //    EXACT same static ID -> must replay entrance animation from scaled-down state!
+    ctx.run(800.0, 600.0, dt, |_ui| {});
+    open = true;
+    ctx.run(800.0, 600.0, dt, |ui| {
+        ui.modal(
+            "settings",
+            "Settings",
+            Vec2::new(target_w, target_h),
+            &mut open,
+            |ui| {
+                ui.label("Body");
+            },
+        );
+    });
+    let r_reopen = ctx
+        .widget_rect(mid)
+        .expect("modal rect on conditional reopen");
+    assert!(
+        r_reopen.width < target_w - 10.0,
+        "conditional reopen must replay entrance animation, got {:.1}",
+        r_reopen.width
+    );
+    for _ in 0..20 {
+        ctx.run(800.0, 600.0, dt, |ui| {
+            ui.modal(
+                "settings",
+                "Settings",
+                Vec2::new(target_w, target_h),
+                &mut open,
+                |ui| {
+                    ui.label("Body");
+                },
+            );
+        });
+    }
+    let r_reopen_settled = ctx.widget_rect(mid).expect("settled reopen modal rect");
+    assert!((r_reopen_settled.width - target_w).abs() < 0.5);
+
+    // 3) Dismiss via Escape and reopen on the very next frame (0 skipped frames) -> must ALSO
+    //    replay entrance animation from scaled-down state.
+    ctx.input_mut().press_key(Key::Escape);
+    ctx.run(800.0, 600.0, dt, |ui| {
+        ui.modal(
+            "settings",
+            "Settings",
+            Vec2::new(target_w, target_h),
+            &mut open,
+            |ui| {
+                ui.label("Body");
+            },
+        );
+    });
+    assert!(!open, "Escape must dismiss open modal");
+
+    open = true;
+    ctx.run(800.0, 600.0, dt, |ui| {
+        ui.modal(
+            "settings",
+            "Settings",
+            Vec2::new(target_w, target_h),
+            &mut open,
+            |ui| {
+                ui.label("Body");
+            },
+        );
+    });
+    let r_immediate = ctx
+        .widget_rect(mid)
+        .expect("modal rect on immediate next-frame reopen");
+    assert!(
+        r_immediate.width < target_w - 10.0,
+        "immediate next-frame reopen after Escape must replay entrance animation, got {:.1}",
+        r_immediate.width
+    );
+
+    // 4) Unmounted modal later called with `open = false` must NOT flash a ghost closing modal.
+    ctx.run(800.0, 600.0, dt, |_ui| {});
+    let mut closed = false;
+    let mut drawn = false;
+    ctx.run(800.0, 600.0, dt, |ui| {
+        drawn = ui.modal(
+            "settings",
+            "Settings",
+            Vec2::new(target_w, target_h),
+            &mut closed,
+            |ui| {
+                ui.label("Ghost");
+            },
+        );
+    });
+    assert!(!drawn, "unmounted modal called with open=false must not flash");
+}
