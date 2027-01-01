@@ -855,7 +855,7 @@ impl<'a> Ui<'a> {
         let (mut resp, st) = self.interact_rect(sid, rect, CursorIcon::Pointer);
         if !st.disabled {
             self.register_focusable(sid);
-            if !self.memory.prev_modal_active || self.in_modal {
+            if self.is_modal_input_allowed() {
                 self.memory.selectable_ids.push((self.current_id(), sid));
             }
             if resp.clicked {

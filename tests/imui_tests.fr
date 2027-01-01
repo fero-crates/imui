@@ -2565,3 +2565,272 @@ fn test_scroll_area_invokes_paint_scroll_overflow_with_distances() {
         assert!(bot <= 0.5, "expected bot <= 0.5, got {bot}");
     }
 }
+
+#[test]
+fn test_stacked_modals_isolate_input_escape_and_painter_hooks() {
+    use std::{cell::RefCell, rc::Rc};
+
+    struct ModalSpyPainter {
+        close_calls: Rc<RefCell<usize>>,
+        backdrop_calls: Rc<RefCell<Vec<f32>>>,
+    }
+    impl StylePainter for ModalSpyPainter {
+        fn paint_close_button(
+            &self,
+            _canvas: &mut canvas::Canvas,
+            _rect: Rect,
+            _hovered: bool,
+            _theme: &Theme,
+        ) {
+            *self.close_calls.borrow_mut() += 1;
+        }
+
+        fn paint_modal_backdrop(
+            &self,
+            _canvas: &mut canvas::Canvas,
+            _viewport: Rect,
+            alpha: f32,
+            _theme: &Theme,
+        ) {
+            self.backdrop_calls.borrow_mut().push(alpha);
+        }
+    }
+
+    let close_calls = Rc::new(RefCell::new(0usize));
+    let backdrop_calls = Rc::new(RefCell::new(Vec::<f32>::new()));
+
+    let mut ctx = Context::new();
+    ctx.theme_mut().metrics.anim_speed = 0.0;
+    ctx.set_painter(ModalSpyPainter {
+        close_calls: Rc::clone(&close_calls),
+        backdrop_calls: Rc::clone(&backdrop_calls),
+    });
+
+    let mut parent_open = true;
+    let mut child_open = true;
+    let mut parent_clicks = 0u32;
+    let mut child_clicks = 0u32;
+    let mut parent_btn_r = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut child_btn_r = Rect::new(0.0, 0.0, 0.0, 0.0);
+
+    let child_opts = ModalOptions::new()
+        .with_closable(false)
+        .with_close_on_backdrop(false)
+        .with_backdrop_alpha(0.72);
+
+    // Frame 1: both modals open (child stacked above parent)
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.modal(
+            "parent",
+            "Parent",
+            Vec2::new(600.0, 420.0),
+            &mut parent_open,
+            |ui| {
+                let r = ui.primary_button("ParentBtn");
+                parent_btn_r = r.rect;
+                if r.clicked {
+                    parent_clicks += 1;
+                }
+            },
+        );
+        ui.modal_with(
+            "child",
+            "Confirm",
+            Vec2::new(260.0, 140.0),
+            &mut child_open,
+            child_opts,
+            |ui| {
+                let r = ui.danger_button("ConfirmBtn");
+                child_btn_r = r.rect;
+                if r.clicked {
+                    child_clicks += 1;
+                }
+            },
+        );
+    });
+    assert!(ctx.has_open_modal());
+    assert!(parent_open && child_open);
+    // Parent modal draws close button; child modal has `closable = false`.
+    assert_eq!(*close_calls.borrow(), 1);
+    assert_eq!(backdrop_calls.borrow().len(), 2);
+    assert!((backdrop_calls.borrow()[1] - 0.72).abs() < 0.02);
+
+    // Frame 2: clicking on parent's button (outside child) must NOT click parent AND must NOT
+    // close either modal (`child` has `close_on_backdrop = false`, `parent` is blocked).
+    ctx.input_mut()
+        .set_mouse_pos(parent_btn_r.center().x, parent_btn_r.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.modal(
+            "parent",
+            "Parent",
+            Vec2::new(600.0, 420.0),
+            &mut parent_open,
+            |ui| {
+                if ui.primary_button("ParentBtn").clicked {
+                    parent_clicks += 1;
+                }
+            },
+        );
+        ui.modal_with(
+            "child",
+            "Confirm",
+            Vec2::new(260.0, 140.0),
+            &mut child_open,
+            child_opts,
+            |ui| {
+                if ui.danger_button("ConfirmBtn").clicked {
+                    child_clicks += 1;
+                }
+            },
+        );
+    });
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.modal(
+            "parent",
+            "Parent",
+            Vec2::new(600.0, 420.0),
+            &mut parent_open,
+            |ui| {
+                if ui.primary_button("ParentBtn").clicked {
+                    parent_clicks += 1;
+                }
+            },
+        );
+        ui.modal_with(
+            "child",
+            "Confirm",
+            Vec2::new(260.0, 140.0),
+            &mut child_open,
+            child_opts,
+            |ui| {
+                if ui.danger_button("ConfirmBtn").clicked {
+                    child_clicks += 1;
+                }
+            },
+        );
+    });
+    assert_eq!(parent_clicks, 0, "lower modal button must be blocked");
+    assert!(parent_open && child_open, "both modals must remain open");
+
+    // Frame 4: clicking child's button DOES fire.
+    ctx.input_mut()
+        .set_mouse_pos(child_btn_r.center().x, child_btn_r.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.modal(
+            "parent",
+            "Parent",
+            Vec2::new(600.0, 420.0),
+            &mut parent_open,
+            |ui| {
+                if ui.primary_button("ParentBtn").clicked {
+                    parent_clicks += 1;
+                }
+            },
+        );
+        ui.modal_with(
+            "child",
+            "Confirm",
+            Vec2::new(260.0, 140.0),
+            &mut child_open,
+            child_opts,
+            |ui| {
+                if ui.danger_button("ConfirmBtn").clicked {
+                    child_clicks += 1;
+                }
+            },
+        );
+    });
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.modal(
+            "parent",
+            "Parent",
+            Vec2::new(600.0, 420.0),
+            &mut parent_open,
+            |ui| {
+                if ui.primary_button("ParentBtn").clicked {
+                    parent_clicks += 1;
+                }
+            },
+        );
+        ui.modal_with(
+            "child",
+            "Confirm",
+            Vec2::new(260.0, 140.0),
+            &mut child_open,
+            child_opts,
+            |ui| {
+                if ui.danger_button("ConfirmBtn").clicked {
+                    child_clicks += 1;
+                }
+            },
+        );
+    });
+    assert_eq!(child_clicks, 1, "top modal button must fire");
+
+    // Frame 6: pressing Escape closes ONLY child modal, leaving parent open.
+    ctx.input_mut().press_key(Key::Escape);
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.modal(
+            "parent",
+            "Parent",
+            Vec2::new(600.0, 420.0),
+            &mut parent_open,
+            |ui| {
+                if ui.primary_button("ParentBtn").clicked {
+                    parent_clicks += 1;
+                }
+            },
+        );
+        ui.modal_with(
+            "child",
+            "Confirm",
+            Vec2::new(260.0, 140.0),
+            &mut child_open,
+            child_opts,
+            |ui| {
+                if ui.danger_button("ConfirmBtn").clicked {
+                    child_clicks += 1;
+                }
+            },
+        );
+    });
+    assert!(!child_open, "Escape must dismiss topmost modal");
+    assert!(parent_open, "Escape must NOT dismiss lower modal");
+
+    // Frame 7-8: parent modal is now interactive again.
+    ctx.input_mut()
+        .set_mouse_pos(parent_btn_r.center().x, parent_btn_r.center().y);
+    ctx.input_mut().mouse_down(MouseButton::Left);
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.modal(
+            "parent",
+            "Parent",
+            Vec2::new(600.0, 420.0),
+            &mut parent_open,
+            |ui| {
+                if ui.primary_button("ParentBtn").clicked {
+                    parent_clicks += 1;
+                }
+            },
+        );
+    });
+    ctx.input_mut().mouse_up(MouseButton::Left);
+    ctx.run(800.0, 600.0, 1.0 / 60.0, |ui| {
+        ui.modal(
+            "parent",
+            "Parent",
+            Vec2::new(600.0, 420.0),
+            &mut parent_open,
+            |ui| {
+                if ui.primary_button("ParentBtn").clicked {
+                    parent_clicks += 1;
+                }
+            },
+        );
+    });
+    assert_eq!(parent_clicks, 1, "parent modal must regain interactivity");
+}

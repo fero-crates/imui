@@ -79,7 +79,7 @@ pub mod layout {
 
 pub use ::layout::{AlignItems, Dimension, GridTrack, JustifyContent, Style as LayoutStyle};
 pub use canvas::{Color, ImageId, Rect};
-pub use containers::WindowOptions;
+pub use containers::{ModalOptions, WindowOptions};
 pub use context::{Context, Response};
 pub use data_widgets::TableColumn;
 pub use id::WidgetId;
@@ -100,10 +100,10 @@ pub use ui::Ui;
 pub mod prelude {
     pub use crate::{
         AlignItems, ButtonKind, Color, Context, CursorIcon, DefaultPainter, Dimension, Easing,
-        GridTrack, ImageId, InputState, JustifyContent, Key, LayoutStyle, Metrics, Modifiers,
-        MouseButton, Padding, Palette, Rect, Response, RichPaintStyle, RichSegment, RichText,
-        RichTextLayout, RichTextResponse, StylePainter, TableColumn, TextInputView, Theme,
-        TooltipAnchor, TooltipOptions, TooltipState, Ui, WidgetId, WidgetState, WindowOptions,
-        layout_rich_text,
+        GridTrack, ImageId, InputState, JustifyContent, Key, LayoutStyle, Metrics, ModalOptions,
+        Modifiers, MouseButton, Padding, Palette, Rect, Response, RichPaintStyle, RichSegment,
+        RichText, RichTextLayout, RichTextResponse, StylePainter, TableColumn, TextInputView,
+        Theme, TooltipAnchor, TooltipOptions, TooltipState, Ui, WidgetId, WidgetState,
+        WindowOptions, layout_rich_text,
     };
 }

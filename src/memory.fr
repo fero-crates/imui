@@ -65,8 +65,8 @@ impl TooltipMemory {
 /// A scrollable widget of one frame, as the next frame's mouse wheel sees it.
 pub(crate) struct WheelRegion {
     pub(crate) id: WidgetId,
-    /// Floating window it is in, and whether it is in a modal.
-    pub(crate) layer: (Option<WidgetId>, bool),
+    /// Floating window it is in, and topmost modal it is in (if any).
+    pub(crate) layer: (Option<WidgetId>, Option<WidgetId>),
     /// Visible part.
     pub(crate) rect: Rect,
     /// Whether it has room to scroll up and down.
@@ -104,8 +104,8 @@ pub(crate) struct Memory {
     pub(crate) prev_selectable_ids: Vec<(WidgetId, WidgetId)>,
     pub(crate) selectable_ids: Vec<(WidgetId, WidgetId)>,
     pub(crate) selectable_arrow_activated: Option<WidgetId>,
-    pub(crate) prev_modal_active: bool,
-    pub(crate) modal_active: bool,
+    pub(crate) prev_modal_stack: Vec<WidgetId>,
+    pub(crate) modal_stack: Vec<WidgetId>,
     pub(crate) popup_rect: Option<Rect>,
     pub(crate) tooltip: TooltipMemory,
 }
@@ -141,8 +141,8 @@ impl Memory {
             prev_selectable_ids: Vec::new(),
             selectable_ids: Vec::new(),
             selectable_arrow_activated: None,
-            prev_modal_active: false,
-            modal_active: false,
+            prev_modal_stack: Vec::new(),
+            modal_stack: Vec::new(),
             popup_rect: None,
             tooltip: TooltipMemory::new(),
         }
@@ -162,8 +162,7 @@ impl Memory {
         self.prev_focusable_ids = std::mem::take(&mut self.focusable_ids);
         self.prev_selectable_ids = std::mem::take(&mut self.selectable_ids);
         self.selectable_arrow_activated = None;
-        self.prev_modal_active = self.modal_active;
-        self.modal_active = false;
+        self.prev_modal_stack = std::mem::take(&mut self.modal_stack);
         if !self.tooltip.seen_this_frame {
             self.tooltip.clear();
         }
@@ -184,6 +183,24 @@ impl Memory {
             .retain(|_, entry| now.saturating_sub(entry.last_frame) <= max_idle_frames);
         let after = self.state.len() + self.anims.len();
         before.saturating_sub(after)
+    }
+
+    /// Returns the topmost open modal from the previous frame, if any.
+    #[inline]
+    pub(crate) fn prev_top_modal(&self) -> Option<WidgetId> {
+        self.prev_modal_stack.last().copied()
+    }
+
+    /// Returns `true` if `id` was an open modal on the previous frame.
+    #[inline]
+    pub(crate) fn was_modal_open(&self, id: WidgetId) -> bool {
+        self.prev_modal_stack.contains(&id)
+    }
+
+    /// Returns `true` if at least one modal is open during the current frame.
+    #[inline]
+    pub(crate) fn has_open_modal(&self) -> bool {
+        !self.modal_stack.is_empty()
     }
 
     /// Ensures `win_id` is tracked in `window_z_order` (appended on top if new).

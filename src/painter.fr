@@ -155,6 +155,47 @@ pub trait StylePainter {
         }
     }
 
+    /// Paints the titlebar close `[×]` button for closable floating windows and modal dialogs.
+    ///
+    /// Override this method on your custom [`StylePainter`] to match pixel-art, 9-slice, or
+    /// branded window chrome instead of the default vector cross.
+    fn paint_close_button(&self, canvas: &mut Canvas, rect: Rect, hovered: bool, theme: &Theme) {
+        if hovered {
+            canvas.fill_round_rect(
+                rect,
+                4.0,
+                Paint::Solid(theme.palette.danger.with_alpha(0.32)),
+            );
+        }
+        let cx = rect.center().x;
+        let cy = rect.center().y;
+        let xcol = if hovered {
+            theme.palette.text
+        } else {
+            theme.palette.text_muted
+        };
+        canvas.draw_line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, xcol, 1.5);
+        canvas.draw_line(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, xcol, 1.5);
+    }
+
+    /// Paints the full-viewport dimmed scrim behind a modal dialog opened via [`crate::Ui::modal`]
+    /// or [`crate::Ui::modal_with`].
+    ///
+    /// `alpha` already incorporates the modal's open/close transition and configured backdrop
+    /// opacity (`0.0..=1.0`).
+    fn paint_modal_backdrop(
+        &self,
+        canvas: &mut Canvas,
+        viewport: Rect,
+        alpha: f32,
+        _theme: &Theme,
+    ) {
+        canvas.fill_rect(
+            viewport,
+            Paint::Solid(Color::rgba(0.0, 0.0, 0.0, alpha.clamp(0.0, 1.0))),
+        );
+    }
+
     /// Paints an inset sub-group container inside a panel or window.
     fn paint_group(&self, canvas: &mut Canvas, rect: Rect, theme: &Theme) {
         let p = &theme.palette;

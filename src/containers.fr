@@ -1,7 +1,7 @@
 //! Layout containers, docked panels, Z-ordered floating windows, modals, scroll areas, and
 //! collapsible sections powered by `layout`.
 
-use canvas::{Color, Paint, Path, Rect, StrokeStyle, TextAlign, TextBaseline};
+use canvas::{Paint, Path, Rect, StrokeStyle, TextAlign, TextBaseline};
 use layout::{
     AlignItems, Dimension, Display, Edges, FlexDirection, FlexWrap, GridTrack, JustifyContent,
     LengthPercentageAuto, Position, Size as LayoutSize, Style as LayoutStyle, TrackRepeat,
@@ -128,6 +128,70 @@ impl WindowOptions {
     #[inline]
     pub fn with_scrollable(mut self, scrollable: bool) -> WindowOptions {
         self.scrollable = scrollable;
+        self
+    }
+}
+
+/// Configuration options for modal dialogs opened via [`Ui::modal_with`].
+///
+/// Defaults match [`Ui::modal`]: closable via the titlebar `[×]` button, backdrop click, or
+/// `Escape`, with a `0.56`-alpha dimmed backdrop.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ModalOptions {
+    /// Whether to display and enable the top-right `[×]` close button in the titlebar.
+    pub closable: bool,
+    /// Whether clicking the dimmed backdrop outside the modal closes it.
+    pub close_on_backdrop: bool,
+    /// Whether pressing `Escape` closes the modal when it is the topmost open modal.
+    pub close_on_escape: bool,
+    /// Peak opacity (`0.0..=1.0`) of the full-screen dimmed backdrop behind the modal.
+    pub backdrop_alpha: f32,
+}
+
+impl Default for ModalOptions {
+    fn default() -> ModalOptions {
+        ModalOptions::new()
+    }
+}
+
+impl ModalOptions {
+    /// Creates default modal options (closable, dismissible by backdrop click and `Escape`,
+    /// `0.56` backdrop opacity).
+    #[inline]
+    pub fn new() -> ModalOptions {
+        ModalOptions {
+            closable: true,
+            close_on_backdrop: true,
+            close_on_escape: true,
+            backdrop_alpha: 0.56,
+        }
+    }
+
+    /// Enables or disables the top-right `[×]` titlebar close button.
+    #[inline]
+    pub fn with_closable(mut self, closable: bool) -> ModalOptions {
+        self.closable = closable;
+        self
+    }
+
+    /// Enables or disables closing the modal when clicking the backdrop outside its frame.
+    #[inline]
+    pub fn with_close_on_backdrop(mut self, close_on_backdrop: bool) -> ModalOptions {
+        self.close_on_backdrop = close_on_backdrop;
+        self
+    }
+
+    /// Enables or disables closing the modal when pressing `Escape`.
+    #[inline]
+    pub fn with_close_on_escape(mut self, close_on_escape: bool) -> ModalOptions {
+        self.close_on_escape = close_on_escape;
+        self
+    }
+
+    /// Sets the peak opacity (`0.0..=1.0`) of the dimmed backdrop behind the modal.
+    #[inline]
+    pub fn with_backdrop_alpha(mut self, backdrop_alpha: f32) -> ModalOptions {
+        self.backdrop_alpha = backdrop_alpha.clamp(0.0, 1.0);
         self
     }
 }
@@ -783,24 +847,8 @@ impl<'a> Ui<'a> {
             if is_closable {
                 let th = win_theme.metrics.titlebar_height;
                 let draw_close = Rect::new(r.right() - 28.0, r.y + 4.0, 22.0, th - 8.0);
-                if close_hov {
-                    ctx.canvas.fill_round_rect(
-                        draw_close,
-                        4.0,
-                        Paint::Solid(win_theme.palette.danger.with_alpha(0.32)),
-                    );
-                }
-                let cx = draw_close.center().x;
-                let cy = draw_close.center().y;
-                let xcol = if close_hov {
-                    win_theme.palette.text
-                } else {
-                    win_theme.palette.text_muted
-                };
-                ctx.canvas
-                    .draw_line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, xcol, 1.5);
-                ctx.canvas
-                    .draw_line(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, xcol, 1.5);
+                ctx.painter
+                    .paint_close_button(ctx.canvas, draw_close, close_hov, &win_theme);
             }
         });
 
@@ -872,8 +920,27 @@ impl<'a> Ui<'a> {
     }
 
     /// Centered modal dialog with a translucent backdrop that blocks all underlying UI
-    /// interactions, animated via [`Easing::EaseOutBack`] (honoring `Theme::metrics::anim_speed`).
+    /// interactions (including lower stacked modals), animated via [`Easing::EaseOutBack`]
+    /// (honoring `Theme::metrics::anim_speed`).
     pub fn modal<F>(&mut self, id: &str, title: &str, size: Vec2, open: &mut bool, f: F) -> bool
+    where
+        F: FnOnce(&mut Ui<'a>),
+    {
+        self.modal_with(id, title, size, open, ModalOptions::default(), f)
+    }
+
+    /// Centered modal dialog configured via [`ModalOptions`] (closability, backdrop/Escape
+    /// dismissal, and backdrop opacity). Supports multiple stacked modals called at the root UI
+    /// level: only the topmost open modal receives input and paints above lower modals.
+    pub fn modal_with<F>(
+        &mut self,
+        id: &str,
+        title: &str,
+        size: Vec2,
+        open: &mut bool,
+        opts: ModalOptions,
+        f: F,
+    ) -> bool
     where
         F: FnOnce(&mut Ui<'a>),
     {
@@ -883,20 +950,8 @@ impl<'a> Ui<'a> {
             return false;
         }
         let alpha = t.clamp(0.0, 1.0);
-        if *open {
-            self.memory.modal_active = true;
-            self.memory.pointer_over_ui = true;
-        }
-
-        let prev_target = self.draw_target;
-        self.draw_target = DrawTarget::Modal;
-
-        let theme = self.theme_rc();
-        let full = Rect::new(0.0, 0.0, self.viewport.x, self.viewport.y);
-        self.paint_deferred_with_clip(0, move |ctx| {
-            ctx.canvas
-                .fill_rect(full, Paint::Solid(Color::rgba(0.0, 0.0, 0.0, 0.56 * alpha)));
-        });
+        let was_open = self.memory.was_modal_open(mid);
+        let is_top_input = was_open && self.memory.prev_top_modal() == Some(mid);
 
         let scale = 0.90 + 0.10 * t;
         let mw = (size.x * scale).min((self.viewport.x - 32.0).max(180.0));
@@ -908,21 +963,42 @@ impl<'a> Ui<'a> {
             mh,
         );
 
+        let theme = self.theme_rc();
         let tb_h = theme.metrics.titlebar_height;
         let close_r = Rect::new(rect.right() - 28.0, rect.y + 4.0, 22.0, tb_h - 8.0);
         let mpos = self.input.mouse_pos;
-        let close_hov = *open && close_r.contains(mpos);
-        if close_hov {
-            *self.cursor = CursorIcon::Pointer;
-            if self.input.left_pressed {
+        let close_hov = *open && opts.closable && is_top_input && close_r.contains(mpos);
+        if is_top_input && *open {
+            if close_hov {
+                *self.cursor = CursorIcon::Pointer;
+                if self.input.left_pressed {
+                    *open = false;
+                }
+            } else if opts.close_on_backdrop && self.input.left_pressed && !rect.contains(mpos) {
                 *open = false;
             }
-        } else if *open && self.input.left_pressed && !rect.contains(mpos) {
-            *open = false;
+            if *open && opts.close_on_escape && self.input.key_pressed(Key::Escape) {
+                *open = false;
+            }
         }
-        if *open && self.input.key_pressed(Key::Escape) {
-            *open = false;
+
+        if *open {
+            self.memory.modal_stack.push(mid);
+            self.memory.pointer_over_ui = true;
         }
+
+        let layer_idx = self.modal_layers.len();
+        self.modal_layers.push(Vec::new());
+        let prev_target = self.draw_target;
+        self.draw_target = DrawTarget::Modal(layer_idx);
+
+        let full = Rect::new(0.0, 0.0, self.viewport.x, self.viewport.y);
+        let backdrop_alpha = opts.backdrop_alpha * alpha;
+        let backdrop_theme = theme.clone();
+        self.paint_deferred_with_clip(0, move |ctx| {
+            ctx.painter
+                .paint_modal_backdrop(ctx.canvas, full, backdrop_alpha, &backdrop_theme);
+        });
 
         let pad = theme.metrics.panel_padding;
         let top_pad = tb_h + pad.top * 0.75;
@@ -951,30 +1027,17 @@ impl<'a> Ui<'a> {
         let node = self.layout_tree.begin_with(style, NodeMeta::widget(mid));
         let title_owned = title.to_string();
         let modal_theme = theme.clone();
+        let draw_close_btn = opts.closable;
         self.paint_deferred_with_clip(0, move |ctx| {
             let r = ctx.rect(node);
             ctx.painter
                 .paint_window(ctx.canvas, r, &title_owned, false, true, &modal_theme);
-            let th = modal_theme.metrics.titlebar_height;
-            let cr = Rect::new(r.right() - 28.0, r.y + 4.0, 22.0, th - 8.0);
-            if close_hov {
-                ctx.canvas.fill_round_rect(
-                    cr,
-                    4.0,
-                    Paint::Solid(modal_theme.palette.danger.with_alpha(0.32)),
-                );
+            if draw_close_btn {
+                let th = modal_theme.metrics.titlebar_height;
+                let cr = Rect::new(r.right() - 28.0, r.y + 4.0, 22.0, th - 8.0);
+                ctx.painter
+                    .paint_close_button(ctx.canvas, cr, close_hov, &modal_theme);
             }
-            let cx = cr.center().x;
-            let cy = cr.center().y;
-            let xcol = if close_hov {
-                modal_theme.palette.text
-            } else {
-                modal_theme.palette.text_muted
-            };
-            ctx.canvas
-                .draw_line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, xcol, 1.5);
-            ctx.canvas
-                .draw_line(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, xcol, 1.5);
         });
 
         let clip_key = mid.child("__clip");
@@ -990,8 +1053,8 @@ impl<'a> Ui<'a> {
             (rect.height - top_pad - pad.bottom).max(1.0),
         );
         let clip = self.resolved_hit_clip(clip_key, full.intersect(rect));
-        let prev_modal = self.in_modal;
-        self.in_modal = true;
+        let prev_modal = self.current_modal_id;
+        self.current_modal_id = Some(mid);
         self.id_stack.push(mid);
         self.layout_stack.push(LayoutFrame::vertical(
             node,
@@ -1003,7 +1066,7 @@ impl<'a> Ui<'a> {
         f(&mut *self);
         self.layout_stack.pop();
         self.id_stack.pop();
-        self.in_modal = prev_modal;
+        self.current_modal_id = prev_modal;
         let _ = self.layout_tree.end();
         self.draw_target = prev_target;
         true

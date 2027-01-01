@@ -178,7 +178,7 @@ pub struct Context {
     layout_tree: LayoutTree<NodeMeta>,
     draw_list: Vec<DrawOp>,
     window_layers: Vec<(WidgetId, Vec<DrawOp>)>,
-    modal_layer: Vec<DrawOp>,
+    modal_layers: Vec<Vec<DrawOp>>,
     tooltip_layer: Vec<DrawOp>,
     overlay_list: Vec<OverlayOp>,
     clips: Vec<ClipEntry>,
@@ -211,7 +211,7 @@ impl Context {
             layout_tree: LayoutTree::with_capacity(256),
             draw_list: Vec::with_capacity(256),
             window_layers: Vec::with_capacity(8),
-            modal_layer: Vec::with_capacity(32),
+            modal_layers: Vec::with_capacity(4),
             tooltip_layer: Vec::with_capacity(16),
             overlay_list: Vec::with_capacity(16),
             clips: Vec::with_capacity(64),
@@ -356,6 +356,12 @@ impl Context {
         self.memory.rects.get(&id.0).copied()
     }
 
+    /// Returns `true` if at least one modal dialog remained open in the last completed frame.
+    #[inline]
+    pub fn has_open_modal(&self) -> bool {
+        self.memory.has_open_modal()
+    }
+
     /// Returns the current frontmost floating window [`WidgetId`] in Z-order, if any floating
     /// windows have been opened.
     #[inline]
@@ -481,7 +487,7 @@ impl Context {
         self.layout_tree.clear();
         self.draw_list.clear();
         self.window_layers.clear();
-        self.modal_layer.clear();
+        self.modal_layers.clear();
         self.tooltip_layer.clear();
         self.overlay_list.clear();
         self.clips.clear();
@@ -538,7 +544,7 @@ impl Context {
                 layout_tree: &mut self.layout_tree,
                 draw_list: &mut self.draw_list,
                 window_layers: &mut self.window_layers,
-                modal_layer: &mut self.modal_layer,
+                modal_layers: &mut self.modal_layers,
                 tooltip_layer: &mut self.tooltip_layer,
                 overlay_list: &mut self.overlay_list,
                 draw_target: DrawTarget::Base,
@@ -561,7 +567,7 @@ impl Context {
                 viewport: Vec2::new(w, h),
                 popup_block_rect: prev_popup_rect,
                 current_window_id: None,
-                in_modal: false,
+                current_modal_id: None,
                 in_tooltip: false,
                 tooltip_options: self.tooltip_options,
                 tab_navigated,

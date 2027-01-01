@@ -33,8 +33,9 @@ pub(crate) enum DrawTarget {
     Base,
     /// Dedicated floating window layer indexed into `Ui::window_layers`.
     Window(usize),
-    /// Modal dialog layer painted above all floating windows.
-    Modal,
+    /// Dedicated modal dialog layer indexed into `Ui::modal_layers` (painted in stack order above
+    /// all floating windows).
+    Modal(usize),
     /// Topmost tooltip layer painted above all panels, floating windows, and modals (below
     /// post-frame overlays such as custom software cursors).
     Tooltip,
@@ -50,7 +51,7 @@ pub struct Ui<'a> {
     pub(crate) layout_tree: &'a mut LayoutTree<NodeMeta>,
     pub(crate) draw_list: &'a mut Vec<DrawOp>,
     pub(crate) window_layers: &'a mut Vec<(WidgetId, Vec<DrawOp>)>,
-    pub(crate) modal_layer: &'a mut Vec<DrawOp>,
+    pub(crate) modal_layers: &'a mut Vec<Vec<DrawOp>>,
     pub(crate) tooltip_layer: &'a mut Vec<DrawOp>,
     pub(crate) overlay_list: &'a mut Vec<OverlayOp>,
     pub(crate) draw_target: DrawTarget,
@@ -67,7 +68,7 @@ pub struct Ui<'a> {
     pub(crate) viewport: Vec2,
     pub(crate) popup_block_rect: Option<Rect>,
     pub(crate) current_window_id: Option<WidgetId>,
-    pub(crate) in_modal: bool,
+    pub(crate) current_modal_id: Option<WidgetId>,
     pub(crate) in_tooltip: bool,
     pub(crate) tooltip_options: TooltipOptions,
     pub(crate) tab_navigated: bool,
@@ -146,16 +147,18 @@ impl<'a> Ui<'a> {
                     }
                 }
             }
-            DrawTarget::Modal => {
-                if !self.modal_layer.is_empty() {
-                    paint_draw_list(
-                        self.canvas,
-                        self.painter,
-                        self.modal_layer,
-                        self.abs_rects,
-                        &clip_rects,
-                        |s, sz, fid| measurer_ref.width(s, sz, fid),
-                    );
+            DrawTarget::Modal(idx) => {
+                if let Some(ops) = self.modal_layers.get_mut(idx) {
+                    if !ops.is_empty() {
+                        paint_draw_list(
+                            self.canvas,
+                            self.painter,
+                            ops,
+                            self.abs_rects,
+                            &clip_rects,
+                            |s, sz, fid| measurer_ref.width(s, sz, fid),
+                        );
+                    }
                 }
             }
             DrawTarget::Tooltip => {
@@ -211,15 +214,17 @@ impl<'a> Ui<'a> {
             }
         }
 
-        if !self.modal_layer.is_empty() {
-            paint_draw_list(
-                self.canvas,
-                self.painter,
-                self.modal_layer,
-                self.abs_rects,
-                &clip_rects,
-                |s, sz, fid| measurer_ref.width(s, sz, fid),
-            );
+        for ops in self.modal_layers.iter_mut() {
+            if !ops.is_empty() {
+                paint_draw_list(
+                    self.canvas,
+                    self.painter,
+                    ops,
+                    self.abs_rects,
+                    &clip_rects,
+                    |s, sz, fid| measurer_ref.width(s, sz, fid),
+                );
+            }
         }
 
         if !self.tooltip_layer.is_empty() {
@@ -235,13 +240,11 @@ impl<'a> Ui<'a> {
     }
 
     pub(crate) fn has_pending_draws(&self) -> bool {
-        if !self.draw_list.is_empty()
-            || !self.modal_layer.is_empty()
-            || !self.tooltip_layer.is_empty()
-        {
+        if !self.draw_list.is_empty() || !self.tooltip_layer.is_empty() {
             return true;
         }
         self.window_layers.iter().any(|(_, ops)| !ops.is_empty())
+            || self.modal_layers.iter().any(|ops| !ops.is_empty())
     }
 
     fn collect_abs_rects(&mut self, node: NodeId, parent_x: f32, parent_y: f32) {
@@ -302,7 +305,13 @@ impl<'a> Ui<'a> {
                     self.draw_list.push(op);
                 }
             }
-            DrawTarget::Modal => self.modal_layer.push(op),
+            DrawTarget::Modal(idx) => {
+                if let Some(ops) = self.modal_layers.get_mut(idx) {
+                    ops.push(op);
+                } else {
+                    self.draw_list.push(op);
+                }
+            }
             DrawTarget::Tooltip => self.tooltip_layer.push(op),
         }
     }
@@ -805,8 +814,15 @@ impl<'a> Ui<'a> {
     }
 
     #[inline]
+    pub(crate) fn is_modal_input_allowed(&self) -> bool {
+        self.memory
+            .prev_top_modal()
+            .map_or(true, |top| self.current_modal_id == Some(top))
+    }
+
+    #[inline]
     pub(crate) fn register_focusable(&mut self, id: WidgetId) {
-        if self.tab_focus_enabled() && (!self.memory.prev_modal_active || self.in_modal) {
+        if self.tab_focus_enabled() && self.is_modal_input_allowed() {
             self.memory.focusable_ids.push(id);
         }
     }
@@ -822,7 +838,7 @@ impl<'a> Ui<'a> {
     }
 
     pub(crate) fn is_blocked_for_window(&self, win_id: WidgetId, pt: Vec2) -> bool {
-        if self.memory.prev_modal_active && !self.in_modal {
+        if !self.is_modal_input_allowed() {
             return true;
         }
         if let Some(pr) = self.popup_block_rect {
@@ -845,13 +861,16 @@ impl<'a> Ui<'a> {
         if self.in_tooltip {
             return false;
         }
-        if self.memory.prev_modal_active && !self.in_modal {
+        if !self.is_modal_input_allowed() {
             return true;
         }
         if let Some(pr) = self.popup_block_rect {
             if pr.contains(pt) {
                 return true;
             }
+        }
+        if self.current_modal_id.is_some() {
+            return false;
         }
         match self.current_window_id {
             Some(cur_wid) => self.is_blocked_for_window(cur_wid, pt),
@@ -882,7 +901,7 @@ impl<'a> Ui<'a> {
             return false;
         }
         let mpos = self.input.mouse_pos;
-        let layer = (self.current_window_id, self.in_modal);
+        let layer = (self.current_window_id, self.current_modal_id);
         let mut outermost = None;
         for region in self.memory.prev_wheel_regions.iter() {
             if region.layer != layer || !region.rect.contains(mpos) {
@@ -915,7 +934,7 @@ impl<'a> Ui<'a> {
             return;
         }
         let visible = rect.intersect(self.cur_layout().clip);
-        let layer = (self.current_window_id, self.in_modal);
+        let layer = (self.current_window_id, self.current_modal_id);
         self.memory.wheel_regions.push(WheelRegion {
             id,
             layer,
